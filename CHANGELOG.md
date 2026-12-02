@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.0 - 2026-12-02 (the hosted server at gateonai.com runs this code)
+
+### Changed
+- Built on the MCP Python SDK 2.x (`mcp>=2.3`): one server for protocol 2026-07-28 and the 2025 versions.
+- 25 tools. New read-only tools, one per site service: `browse_categories`, `find_tools_for_task`, `get_alternatives`, `get_ai_stack_page`, `get_stack_for_role`, `get_best_for`, `read_guides`, `get_community_workflows`.
+- `get_tool_details` adds the section "Check the provider's own documents": links to the provider's own privacy policy, legal notice / imprint and terms (found automatically, checked monthly), four generic questions to ask the provider, and the note that GateOnAI does not review these documents.
+- The "## Tools" table and the "## Tool Reference" in this README are generated from the server's own tool list.
+- Every tool keeps the same `outputSchema` and returns `structuredContent`.
+
 ## Unreleased - 2026-11-01 (same tools and arguments; the hosted server at gateonai.com runs this code)
 
 ### Changed

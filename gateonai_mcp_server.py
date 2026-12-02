@@ -3,9 +3,9 @@ import contextlib
 import asyncio, sys, os, re, logging, uuid, json, datetime, zlib, base64
 import httpx
 from mcp.server import Server
-from mcp.server.models import InitializationOptions
-from mcp.server.lowlevel.server import NotificationOptions
-from mcp.types import Tool, TextContent, CallToolResult, ListToolsResult, Resource
+from mcp.server.caching import CacheHint  # 2026-11-26 P2: SDK 2.x (protocol 2026-07-28)
+from mcp.types import (Tool, TextContent, CallToolResult, ListToolsResult, Resource, ListResourcesResult,
+                       ReadResourceResult, TextResourceContents, ListPromptsResult, EmptyResult)
 from pydantic import AnyUrl
 try:
     import redis.asyncio as aioredis
@@ -20,7 +20,8 @@ logger = logging.getLogger("gateonai-mcp")
 # where the service sets GATEONAI_MCP_REDIS=1. Every tool works without it.
 REDIS_ENABLED = aioredis is not None and os.getenv("GATEONAI_MCP_REDIS", "") == "1"
 
-SERVER_VERSION = "1.4.2"
+SERVER_VERSION = "2.1.0"  # 2026-11-26 P1d: + 8 read-only tools (one per site service), optional inputs on 3 tools
+SERVER_INSTRUCTIONS = ("GateOnAI (www.gateonai.com) is an independent European directory of AI tools, made in Patras, Greece (EU) and hosted in Paris, France (EU). Tool descriptions are written from each provider's own website. GDPR and EU-hosting entries quote what the provider states on its own page, with the source and the check date: they are provider statements, not certifications. GateOnAI lists the pricing model only (free, freemium, free trial, paid), never prices. Compatible tools and pipelines are possible hand-overs based on input and output types, not confirmed integrations. Every tool here is read-only.")
 
 # One typed output contract for every tool (2026-09-28). call_tool() fills structuredContent
 # from the final text in ONE place, so no tool can drift from it; the text content is unchanged
@@ -87,7 +88,7 @@ def _fmt(t, v=False):
             lines.append(f"  Pros: {p}")
     return "\n".join(lines)
 
-server = Server("gateonai", version=SERVER_VERSION)
+# 2026-11-26 P2: `server` is built after the handlers (SDK 2.x takes them as Server(on_*=...)), see the end.
 
 # ── Usage analytics (George's own dashboard, not a third-party metering
 # service - built after declining an outside MCP-metering vendor pitch) ──
@@ -107,15 +108,14 @@ async def _get_stats_redis():
         _stats_redis = aioredis.from_url("redis://127.0.0.1:6379/1")
     return _stats_redis
 
-def _client_label() -> str:
+def _client_label(ctx) -> str:
     """2026-10-12: a short, non-personal label for the calling program ("claude-ai", "python-httpx"...), for
     usage stats only. clientInfo.name if the client sent one, else the first word of the User-Agent. Cut at the
     first / ( ; @ or space, only [a-z0-9._-], max 32 chars: never an IP, a full User-Agent or an e-mail."""
     raw = ""
     try:
-        ctx = server.request_context
         cp = getattr(getattr(ctx, "session", None), "client_params", None)
-        info = getattr(cp, "clientInfo", None)
+        info = getattr(cp, "client_info", None)
         raw = (getattr(info, "name", "") or "").strip()
         if not raw:
             req = getattr(ctx, "request", None)
@@ -154,6 +154,9 @@ _COUNTED_TOOLS = frozenset({
     "get_workflow_template",
     "build_workflow_board",
     "analyze_ai_stack",
+    # 2026-11-26 P1d
+    "browse_categories", "find_tools_for_task", "get_alternatives", "get_ai_stack_page",
+    "get_stack_for_role", "get_best_for", "read_guides", "get_community_workflows",
 })
 
 
@@ -176,7 +179,7 @@ async def _record_invalid_call(client: str) -> None:
 async def _record_tool_call(name: str, client: str = "unknown") -> None:
     if not REDIS_ENABLED:
         return
-    if client.startswith("gateonai-"):  # our own scripts, e.g. /root/compare_search.py
+    if client.startswith("gateonai-"):  # our own check scripts
         return
     if name not in _COUNTED_TOOLS:
         await _record_invalid_call(client)
@@ -245,31 +248,32 @@ AVAILABLE_RESOURCES = [
 ]
 
 
-@server.list_resources()
-async def list_resources():
-    return AVAILABLE_RESOURCES
+async def list_resources(ctx, params):
+    return ListResourcesResult(resources=AVAILABLE_RESOURCES)
 
 
-@server.read_resource()
-async def read_resource(uri: AnyUrl) -> str:
-    if str(uri) == "gateonai://tools/new":
+async def read_resource(ctx, params):
+    uri = str(params.uri)
+    if uri == "gateonai://tools/new":
         data = await _get("/tools/", {"ordering": "-id", "limit": 10})
-        return json.dumps(data.get("results", []), indent=2)
+        return ReadResourceResult(contents=[TextResourceContents(uri=uri, mimeType="application/json",
+                                                                 text=json.dumps(data.get("results", []), indent=2))],
+                                  ttlMs=300000, cacheScope="public")  # 2026-11-26 P2: fresh for 5 min
     raise ValueError(f"Unknown resource URI: {uri}")
 
 
-@server.subscribe_resource()
-async def subscribe_resource(uri: AnyUrl) -> None:
-    session = server.request_context.session
+async def subscribe_resource(ctx, params):  # 2025 SSE / session clients (2026 stateless HTTP has no push channel)
+    uri = str(params.uri); session = ctx.session
     _subscriptions.setdefault(str(uri), set()).add(session)
     logger.warning(f"MCP client subscribed to {uri} (now {len(_subscriptions[str(uri)])} subscriber(s))")
+    return EmptyResult()
 
 
-@server.unsubscribe_resource()
-async def unsubscribe_resource(uri: AnyUrl) -> None:
-    session = server.request_context.session
+async def unsubscribe_resource(ctx, params):
+    uri = str(params.uri); session = ctx.session
     _subscriptions.get(str(uri), set()).discard(session)
     logger.warning(f"MCP client unsubscribed from {uri}")
+    return EmptyResult()
 
 
 async def _redis_subscription_listener():
@@ -303,7 +307,7 @@ async def _redis_subscription_listener():
                 dead = set()
                 for session in list(sessions):
                     try:
-                        await session.send_resource_updated(AnyUrl(uri))
+                        await session.send_resource_updated(uri)
                     except Exception:
                         dead.add(session)
                 for d in dead:
@@ -399,7 +403,7 @@ async def _list_tools_raw():
             name="compare_ai_tools",
             title="Compare AI Tools",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": True},
-            description="Compare two or three AI tools head-to-head. Returns pricing, features, GateOnAI scores, pros/cons, and a recommendation on which tool to choose.",
+            description="Compare two or three AI tools side by side from GateOnAI data: pricing model, category, GateOnAI Score, pros and cons. GateOnAI does not pick a winner. The GateOnAI Score follows GateOnAI's own automatic method, not a universal ranking.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -414,7 +418,7 @@ async def _list_tools_raw():
             name="get_tool_details",
             title="Get Tool Details",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": True},
-            description="Get comprehensive details about a specific AI tool by its URL slug. Returns full description, pricing, GateOnAI score breakdown, pros/cons, GDPR status, and FAQ.",
+            description="Get comprehensive details about a specific AI tool by its URL slug. Returns the description, pricing model, GateOnAI Score breakdown, pros and cons, GDPR / EU-hosting statements from the provider's own page, and FAQ.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -606,7 +610,7 @@ from mcp.types import GetPromptResult, Prompt, PromptArgument, PromptMessage
 
 PROMPTS = {
     "find_ai_tool": (
-        "Find the best AI tool for a task: search GateOnAI, compare the strongest candidates, recommend one.",
+        "Find the best AI tool for a task: search GateOnAI, compare the strongest candidates, say which fits.",
         [PromptArgument(name="task", description="What you want to do, e.g. 'transcribe sales calls'", required=True),
          PromptArgument(name="budget", description="Optional: free, freemium or paid", required=False)],
     ),
@@ -616,7 +620,7 @@ PROMPTS = {
          PromptArgument(name="profession", description="Optional: your role, e.g. 'marketer'", required=False)],
     ),
     "compare_tools": (
-        "Compare specific AI tools side by side: pricing, strengths, and which fits which use case.",
+        "Compare specific AI tools side by side: pricing model, strengths, and which fits which use case.",
         [PromptArgument(name="tools", description="Two or three tool names, e.g. 'Claude, ChatGPT, Gemini'", required=True)],
     ),
 }
@@ -627,7 +631,7 @@ def _prompt_text(name, a):
         budget = f" My budget: {a['budget']}." if a.get("budget") else ""
         return (f"I need an AI tool to: {a['task']}.{budget}\n\n"
                 "Use the GateOnAI tools: call search_ai_tools to find candidates, then compare_ai_tools on the two or "
-                "three strongest. Recommend one, explain why in two or three sentences, and give each tool's GateOnAI "
+                "three strongest. Say which one fits my task and why in two or three sentences, as your own reading of the data (GateOnAI does not pick a winner), and give each tool's GateOnAI "
                 "link. If GDPR or EU hosting comes up, report only what the providers themselves state.")
     if name == "build_ai_workflow":
         role = f" I work as: {a['profession']}." if a.get("profession") else ""
@@ -635,18 +639,17 @@ def _prompt_text(name, a):
                 "Use get_ai_workflow to plan the steps with one tool per step, then build_workflow_board to give me a "
                 "shareable board link. Keep only the steps I actually need, and say what each step does.")
     return (f"Compare these AI tools for me: {a['tools']}.\n\n"
-            "Use compare_ai_tools (and get_tool_details where you need more). Summarize pricing, main strengths and "
+            "Use compare_ai_tools (and get_tool_details where you need more). Summarize the pricing model, main strengths and "
             "limits, then tell me which one fits which use case. For GDPR or EU hosting, report only what the "
             "providers themselves state.")
 
 
-@server.list_prompts()
-async def list_prompts():
-    return [Prompt(name=n, description=d, arguments=args) for n, (d, args) in PROMPTS.items()]
+async def list_prompts(ctx, params):
+    return ListPromptsResult(prompts=[Prompt(name=n, description=d, arguments=args) for n, (d, args) in PROMPTS.items()])
 
 
-@server.get_prompt()
-async def get_prompt(name, arguments):
+async def get_prompt(ctx, params):
+    name, arguments = params.name, params.arguments
     if name not in PROMPTS:
         raise ValueError(f"Unknown prompt: {name}")
     a = {k: str(v).strip() for k, v in (arguments or {}).items() if v is not None and str(v).strip()}
@@ -657,12 +660,12 @@ async def get_prompt(name, arguments):
         PromptMessage(role="user", content=TextContent(type="text", text=_prompt_text(name, a)))])
 
 
-@server.list_tools()
-async def list_tools():
+async def list_tools(ctx, params):
     """Every tool declares the same output contract (OUTPUT_SCHEMA), filled in call_tool()."""
     result = await _list_tools_raw()
+    _p1d_extend_tools(result.tools)  # 2026-11-26 P1d
     for t in result.tools:
-        t.outputSchema = OUTPUT_SCHEMA
+        t.output_schema = OUTPUT_SCHEMA
     return result
 
 
@@ -708,6 +711,544 @@ async def _eu_rows():
     if _EU["data"] is None or time.time() - _EU["at"] > 3600:
         _EU.update(data=await _get("/eu-tools/"), at=time.time())
     return _EU["data"]
+
+
+# ── P1d (2026-11-26, claude/mcp-a2a-plan-2026-11-25.md): one read-only tool per site service ──
+# Every tool reads the same public /api/ endpoint the website page uses, so site and MCP always agree.
+# Rules (same as the site): pricing model only, no "verified" / featured / affiliate fields, no visitor
+# ratings, scores are GateOnAI's own method, IO connections are computed (not tested), pages that do not
+# meet the publishing rule are marked as drafts. Slugs are checked before they go into a URL path.
+# Heavy answers are kept in a small in-process cache (one fetch per key at a time, so many clients at once
+# cause one API call, not many).
+_P1D_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,99}")
+_P1D_CACHE = {}          # (path, params) -> (expires_at, data)
+_P1D_LOCKS = {}
+_P1D_TTL = {"/site-index/": 3600, "/io-graph/overview/": 3600, "/my-stack/roles/": 3600, "/tasks/explorer/": 1800,
+            "/best-tools/": 1800, "/best-for/": 1800, "/categories/": 1800, "/ai-stack/": 1800}
+_P1D_PAGES = {  # public page for each service (same paths the site uses)
+    "category": "/category/{}", "free": "/free-ai-tools/{}", "use_case": "/ai-tool-for/{}", "alternatives": "/alternatives/{}",
+    "ai_stack": "/ai-stack-for/{}", "blog": "/blog/{}", "prompts": "/prompts/{}/", "my_stack": "/my-stack",
+    "community": "/workbench", "graph": "/graph", "browse": "/browse",
+}
+P1D_NEW_TOOLS = frozenset({"browse_categories", "find_tools_for_task", "get_alternatives", "get_ai_stack_page",
+                           "get_stack_for_role", "get_best_for", "read_guides", "get_community_workflows"})
+
+
+def _p1d_page(kind, slug=""):
+    return BASE_URL + _P1D_PAGES[kind].format(slug)
+
+
+def _p1d_slug(value):
+    s = re.sub(r"[^a-z0-9-]+", "-", str(value or "").lower().strip()).strip("-")
+    return s if _P1D_SLUG.fullmatch(s or "") else ""
+
+
+async def _p1d_get(path, params=None, ttl=None):
+    import time
+    ttl = _P1D_TTL.get(path, 300) if ttl is None else ttl
+    key = (path, tuple(sorted((params or {}).items())))
+    hit = _P1D_CACHE.get(key)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    lock = _P1D_LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        hit = _P1D_CACHE.get(key)
+        if hit and hit[0] > time.time():
+            return hit[1]
+        data = await _get(path, params)
+        if len(_P1D_CACHE) > 400:  # bounded: drop the entries that expire first
+            for k in sorted(_P1D_CACHE, key=lambda k: _P1D_CACHE[k][0])[:100]:
+                _P1D_CACHE.pop(k, None); _P1D_LOCKS.pop(k, None)
+        _P1D_CACHE[key] = (time.time() + ttl, data)
+        return data
+
+
+def _p1d_text(text, error=False):
+    return CallToolResult(content=[TextContent(type="text", text=text)], isError=error)
+
+
+def _p1d_words(q):
+    return [w for w in re.split(r"[^a-z0-9]+", str(q or "").lower()) if len(w) > 1]
+
+
+def _p1d_match(q, *fields):
+    """Share of the query words found in the given fields (0..1); long words match on their first 6 letters
+    ('transcribe' finds 'transcription', 'meetings' finds 'meeting')."""
+    words = _p1d_words(q)
+    hay = " ".join(str(f or "").lower() for f in fields)
+    return sum(1 for w in words if (w[:6] if len(w) > 6 else w) in hay) / len(words) if words else 0.0
+
+
+def _p1d_limit(arguments, default=10, top=30):
+    try:
+        return max(1, min(int(arguments.get("limit", default)), top))
+    except (TypeError, ValueError):
+        return default
+
+
+def _p1d_tools_block(tools, limit):
+    if isinstance(tools, dict):  # {step or group: [tools]} -> one flat list
+        tools = [t for v in tools.values() for t in (v if isinstance(v, list) else [v])]
+    out = []
+    for t in (tools or [])[:limit]:
+        if isinstance(t, dict) and isinstance(t.get("tool"), dict):
+            t = t["tool"]
+        if isinstance(t, dict) and t.get("slug"):
+            out += [_fmt(t), ""]
+        elif isinstance(t, str) and _P1D_SLUG.fullmatch(t):
+            out += [f"- {t} → {BASE_URL}/tools/{t}", ""]
+    return out
+
+
+def _p1d_is_404(e):
+    return isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 404
+
+
+def _p1d_step_lines(steps, limit=12):
+    """Steps of an AI stack / role plan: label + the tool(s) of the step, whatever the exact keys are."""
+    out = []
+    for i, s in enumerate((steps or [])[:limit], 1):
+        if not isinstance(s, dict):
+            out.append(f"**Step {i}: {s}**"); continue
+        label = s.get("action_label") or s.get("title") or s.get("label") or s.get("name") or s.get("step") or ""
+        out.append(f"**Step {s.get('step_number', i)}: {label}**".rstrip())
+        if s.get("purpose") or s.get("description"):
+            out.append(f"  {(s.get('purpose') or s.get('description'))[:240]}")
+        tools = s.get("tools") or ([s["tool"]] if isinstance(s.get("tool"), dict) else [])
+        for t in tools[:3]:
+            if isinstance(t, dict) and t.get("slug"):
+                out.append(f"  Tool: {t.get('name', t['slug'])} ({t.get('pricing_type', '?')}) → {BASE_URL}/tools/{t['slug']}")
+        out.append("")
+    return out
+
+
+async def _p1d_browse_categories(a):
+    limit = _p1d_limit(a, 15, 40)
+    cat = _p1d_slug(a.get("category"))
+    if not cat:
+        cats = sorted(await _p1d_get("/categories/"), key=lambda c: -(c.get("tools_count") or 0))
+        lines = [f"## GateOnAI categories ({len(cats)})", ""]
+        lines += [f"- **{c.get('name')}** - {c.get('tools_count', 0):,} tools → {_p1d_page('category', c.get('slug'))}" for c in cats]
+        lines += ["", "Call browse_categories with category=<slug> for the tools of one category (free_only=true for the free list)."]
+        return _p1d_text("\n".join(lines))
+    try:
+        info = await _p1d_get(f"/categories/{cat}/")
+    except Exception as e:
+        if _p1d_is_404(e):
+            return _p1d_text(f"No category '{cat}'. Call browse_categories without arguments for the list of category slugs.", True)
+        raise
+    if a.get("free_only"):
+        d = await _p1d_get(f"/free-tools/{cat}/")
+        tools, page = d.get("tools", []), _p1d_page("free", cat)
+        head = f"## Free-plan AI tools in {info.get('name', cat)} ({len(tools)})"
+    else:
+        tools = await _p1d_get(f"/categories/{cat}/tools/")
+        tools = sorted(tools, key=lambda t: -(t.get("gateonai_score") or 0))
+        page = _p1d_page("category", cat)
+        head = f"## {info.get('name', cat)} - {len(tools)} AI tools (by GateOnAI Score)"
+    lines = [head]
+    if info.get("description"):
+        lines.append(str(info["description"])[:300])
+    lines += [""] + _p1d_tools_block(tools, limit) + [f"🔗 {page}"]
+    return _p1d_text("\n".join(lines))
+
+
+async def _p1d_find_tools_for_task(a):
+    limit = _p1d_limit(a, 10, 30)
+    task = str(a.get("task") or "").strip()
+    if not task:
+        pop = await _p1d_get("/tasks/popular/")
+        lines = ["## Popular use cases on GateOnAI", ""]
+        lines += [f"- **{t.get('name')}** - {t.get('tool_count', 0)} tools → {_p1d_page('use_case', t.get('slug'))}" for t in pop]
+        lines += ["", "Call find_tools_for_task with task=<words or slug> for the tools of one use case."]
+        return _p1d_text("\n".join(lines))
+    slug = _p1d_slug(task)
+    d = None
+    if slug:
+        try:
+            d = await _p1d_get(f"/tasks/{slug}/")
+        except Exception as e:
+            if not _p1d_is_404(e):
+                raise
+    if d is None:
+        ex = await _p1d_get("/tasks/explorer/")
+        cards = [(c, _p1d_match(task, c.get("name"), c.get("slug"), c.get("area_name"))) for c in ex.get("cards", [])]
+        cards = sorted([x for x in cards if x[1] >= 0.5], key=lambda x: (-x[1], -(x[0].get("n") or 0)))[:12]
+        if not cards:
+            return _p1d_text(f"No use case matches '{task}'. Try search_ai_tools with the same words, or call find_tools_for_task without arguments for popular use cases.")
+        if len(cards) > 1 and cards[0][1] == cards[1][1]:
+            lines = [f"## Use cases matching '{task}'", ""]
+            lines += [f"- **{c.get('name')}** ({c.get('area_name', '')}) - {c.get('n', 0)} tools, slug `{c.get('slug')}` → {_p1d_page('use_case', c.get('slug'))}" for c, _ in cards]
+            lines += ["", "Call find_tools_for_task again with one of these slugs."]
+            return _p1d_text("\n".join(lines))
+        card = cards[0][0]; slug = card.get("slug")
+        try:
+            d = await _p1d_get(f"/tasks/{slug}/")
+        except Exception as e:
+            if not _p1d_is_404(e):
+                raise
+            top = [t.get("name") or t.get("slug") if isinstance(t, dict) else str(t) for t in (card.get("top") or [])][:8]
+            return _p1d_text("\n".join([f"## {card.get('name', slug)} ({card.get('area_name', '')})",
+                                         f"{card.get('n', 0)} listed tools; top: {', '.join(filter(None, top)) or '-'}",
+                                         f"🔗 {_p1d_page('use_case', slug)}"]))
+    tools = d.get("tools", [])
+    lines = [f"## AI tools for {d.get('name', slug)} ({len(tools)})"]
+    if d.get("seo_description"):
+        lines.append(str(d["seo_description"])[:300])
+    lines += [""] + _p1d_tools_block(tools, limit)
+    if d.get("indexable") is False:
+        lines.append("_This use-case page does not meet GateOnAI's publishing rule yet (not indexed): treat it as a draft._\n")
+    lines.append(f"🔗 {_p1d_page('use_case', d.get('slug', slug))}")
+    return _p1d_text("\n".join(lines))
+
+
+async def _p1d_get_alternatives(a):
+    slug = _p1d_slug(a.get("slug"))
+    if not slug:
+        return _p1d_text("Give the tool slug, e.g. slug='chatgpt' (slugs appear in search_ai_tools results).", True)
+    try:
+        d = await _p1d_get(f"/alternatives/{slug}/")
+    except Exception as e:
+        if _p1d_is_404(e):
+            return _p1d_text(f"No tool '{slug}' on GateOnAI. Find the slug with search_ai_tools first.", True)
+        raise
+    o, alts, meta = d.get("original", {}), d.get("alternatives", []), d.get("meta", {})
+    lines = [f"## Alternatives to {o.get('name', slug)} ({meta.get('total', len(alts))} listed, {meta.get('free_count', 0)} with a free plan)",
+             "Listed tools with a similar purpose, in GateOnAI's order. GateOnAI does not pick a winner.", ""]
+    for t in alts[:_p1d_limit(a, 10, 20)]:
+        lines.append(_fmt(t))
+        if t.get("best_for"):
+            lines.append(f"  Best for: {str(t['best_for'])[:160]}")
+        lines.append("")
+    lines.append(f"🔗 {_p1d_page('alternatives', slug)}")
+    return _p1d_text("\n".join(lines))
+
+
+async def _p1d_get_ai_stack_page(a):
+    slug = _p1d_slug(a.get("audience"))
+    if not slug:
+        d = await _p1d_get("/ai-stack/")
+        lines = ["## AI stack pages on GateOnAI (one plan per audience)", ""]
+        for p in d.get("pages", []):
+            note = "" if p.get("indexable", True) else " _(draft)_"
+            st = p.get("steps")
+            st = f"{len(st)} steps ({', '.join(str(x) for x in st[:6])})" if isinstance(st, list) else f"{st or 0} steps"
+            lines.append(f"- **{p.get('title')}** - {st}, {p.get('tool_count', 0)} tools, slug `{p.get('slug')}`{note} → {_p1d_page('ai_stack', p.get('slug'))}")
+        lines += ["", "Call get_ai_stack_page with audience=<slug> for the steps and tools of one page."]
+        return _p1d_text("\n".join(lines))
+    try:
+        d = await _p1d_get(f"/ai-stack/{slug}/")
+    except Exception as e:
+        if _p1d_is_404(e):
+            return _p1d_text(f"No AI stack page '{slug}'. Call get_ai_stack_page without arguments for the list.", True)
+        raise
+    wf = d.get("workflow")
+    steps = d.get("steps") if isinstance(d.get("steps"), list) else (
+        wf.get("steps", []) if isinstance(wf, dict) else wf if isinstance(wf, list) else [])
+    lines = [f"## {d.get('title', slug)}"]
+    for k in ("intro", "description"):
+        if d.get(k):
+            lines.append(str(d[k])[:400]); break
+    lines += [""] + _p1d_step_lines(steps)
+    if d.get("left_out_steps"):
+        lines.append(f"Steps left out (no listed tool meets the rule yet): {len(d['left_out_steps'])}")
+    if d.get("notice"):
+        lines.append(f"_{str(d['notice'])[:300]}_")
+    if d.get("indexable") is False:
+        lines.append("_This page does not meet GateOnAI's publishing rule yet (not indexed): treat it as a draft._")
+    lines.append(f"\n🔗 {_p1d_page('ai_stack', slug)}")
+    return _p1d_text("\n".join(lines))
+
+
+async def _p1d_get_stack_for_role(a):
+    role = str(a.get("role") or "").strip()
+    if not role:
+        return _p1d_text("Give a role or profession, e.g. role='podcast producer' or role='nurse'.", True)
+    d = await _p1d_get("/my-stack/roles/")
+    roles = [r for r in d.get("roles", []) if isinstance(r, list) and r]
+    slug = _p1d_slug(role)
+    exact = [r for r in roles if r[0] == slug]
+    if not exact:
+        scored = sorted(((r, _p1d_match(role, *r)) for r in roles), key=lambda x: -x[1])
+        scored = [x for x in scored if x[1] >= 0.5][:10]
+        if not scored:
+            return _p1d_text(f"No role matches '{role}' among {len(roles):,} roles. Try a shorter job title.")
+        if len(scored) > 1 and scored[0][1] == scored[1][1]:
+            lines = [f"## Roles matching '{role}'", ""]
+            lines += [f"- {' · '.join(str(x) for x in r[1:])} - slug `{r[0]}`" for r, _ in scored]
+            lines += ["", "Call get_stack_for_role again with one of these slugs."]
+            return _p1d_text("\n".join(lines))
+        exact = [scored[0][0]]
+    r = await _p1d_get(f"/my-stack/role/{exact[0][0]}/")
+    lines = [f"## AI stack for {r.get('profession', exact[0][0])}" + (f" ({r['sector']})" if r.get("sector") else ""), ""]
+    if r.get("steps"):
+        lines += _p1d_step_lines(r["steps"])
+    tl = _p1d_tools_block(r.get("tools"), _p1d_limit(a, 10, 20))
+    if tl:
+        lines += ["", "### Tools"] + tl
+    lines.append(f"🔗 {_p1d_page('my_stack')}")
+    return _p1d_text("\n".join(lines))
+
+
+async def _p1d_get_best_for(a):
+    goal, cat = str(a.get("goal") or "").strip(), _p1d_slug(a.get("category"))
+    if cat:
+        d = await _p1d_get("/best-tools/")
+        c = next((c for c in d.get("categories", []) if c.get("category_slug") == cat), None)
+        if not c:
+            return _p1d_text(f"No category '{cat}'. Call browse_categories for the category slugs.", True)
+        lines = [f"## GateOnAI's list for {c.get('category_name', cat)} ({d.get('year', '')})", ""]
+        lines += _p1d_tools_block(c.get("tools", []), _p1d_limit(a, 10, 20))
+        lines.append(f"🔗 {_p1d_page('category', cat)}")
+        return _p1d_text("\n".join(lines))
+    goals = await _p1d_get("/best-for/")
+    if goal:
+        g = max(goals, key=lambda g: _p1d_match(goal, g.get("key"), g.get("label"), g.get("desc")), default=None)
+        if g and _p1d_match(goal, g.get("key"), g.get("label"), g.get("desc")) > 0:
+            lines = [f"## {g.get('label')}", str(g.get("desc") or ""), f"{g.get('total', 0)} tools, {g.get('free_count', 0)} with a free plan. Top 3 by GateOnAI Score:", ""]
+            lines += _p1d_tools_block(g.get("tools", []), 3)
+            for k in ("browse_url", "alts_url"):
+                if str(g.get(k) or "").startswith("/"):
+                    lines.append(f"🔗 {BASE_URL}{g[k]}")
+            return _p1d_text("\n".join(lines))
+    lines = ["## Goals on GateOnAI (top tools by GateOnAI Score)", ""]
+    for g in goals:
+        names = ", ".join(t.get("name", "") for t in g.get("tools", [])[:3])
+        lines.append(f"- **{g.get('label')}** (`{g.get('key')}`) - {g.get('total', 0)} tools; top: {names}")
+    lines += ["", "Call get_best_for with goal=<key or words>, or category=<slug> for one category's list."]
+    return _p1d_text("\n".join(lines))
+
+
+def _p1d_plain(html, n):
+    t = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", str(html or ""))
+    t = re.sub(r"\s+", " ", re.sub(r"(?s)<[^>]+>", " ", t)).strip()
+    return t[:n] + ("..." if len(t) > n else "")
+
+
+async def _p1d_read_guides(a):
+    slug = _p1d_slug(a.get("slug"))
+    if slug:
+        try:
+            p = await _p1d_get(f"/blog/{slug}/")
+        except Exception as e:
+            if _p1d_is_404(e):
+                return _p1d_text(f"No guide '{slug}'. Call read_guides without slug for the list.", True)
+            raise
+        content = str(p.get("content") or "")
+        heads = re.findall(r"(?is)<h[23][^>]*>(.*?)</h[23]>", content) or re.findall(r"(?m)^#{2,3}\s+(.+)$", content)
+        lines = [f"## {p.get('title', slug)}", f"Published {str(p.get('published_at') or '')[:10]} · {p.get('read_time', '?')} min read", ""]
+        if p.get("excerpt"):
+            lines += [str(p["excerpt"])[:400], ""]
+        if heads:
+            lines += ["### Sections"] + [f"- {_p1d_plain(h, 120)}" for h in heads[:20]] + [""]
+        lines += ["### Start of the text", _p1d_plain(content, 1500), ""]
+        try:
+            rel = await _p1d_get(f"/blog/{slug}/related-tools/")
+            if rel.get("tools"):
+                lines += ["### Tools named in this guide"] + _p1d_tools_block(rel["tools"], 8)
+        except Exception:
+            pass
+        lines.append(f"🔗 Full text: {_p1d_page('blog', slug)}")
+        return _p1d_text("\n".join(lines))
+    query, posts, page = str(a.get("query") or "").strip(), [], 1
+    while page <= 3:
+        d = await _p1d_get("/blog/", {"page": page} if page > 1 else None)
+        posts += d.get("results", [])
+        if not d.get("next"):
+            break
+        page += 1
+    if query:
+        posts = sorted([p for p in posts if _p1d_match(query, p.get("title"), p.get("excerpt"), " ".join(p.get("tag_list") or [])) >= 0.5],
+                       key=lambda p: -_p1d_match(query, p.get("title"), p.get("excerpt")))
+    lines = [f"## GateOnAI guides" + (f" matching '{query}'" if query else " (newest first)"), ""]
+    for p in posts[:_p1d_limit(a, 10, 30)]:
+        lines += [f"**{p.get('title')}** ({str(p.get('published_at') or '')[:10]}, {p.get('read_time', '?')} min)",
+                  f"  {str(p.get('excerpt') or '')[:200]}", f"  slug `{p.get('slug')}` → {_p1d_page('blog', p.get('slug'))}", ""]
+    if len(lines) == 2:
+        lines.append("No guide matches. Try fewer words.")
+    return _p1d_text("\n".join(lines))
+
+
+async def _p1d_get_community_workflows(a):
+    d = await _p1d_get("/workbench/community/")
+    rows, q = d.get("results", []), str(a.get("query") or "").strip()
+    if q:
+        rows = [w for w in rows if _p1d_match(q, w.get("title"), w.get("description"), w.get("profession")) >= 0.5]
+    lines = ["## Workflows shared on GateOnAI" + (f" matching '{q}'" if q else ""),
+             "Boards that GateOnAI (official) or visitors chose to share. No personal data is shown.", ""]
+    for w in rows[:_p1d_limit(a, 10, 30)]:
+        tools = [t.get("name") or t.get("slug") if isinstance(t, dict) else str(t) for t in (w.get("tools") or [])][:8]
+        lines += [f"**{w.get('title')}**" + (" (GateOnAI)" if w.get("official") else "") + (f" - {w['profession']}" if w.get("profession") else ""),
+                  *([f"  {str(w['description'])[:200]}"] if w.get("description") else []),
+                  f"  {len(w['steps']) if isinstance(w.get('steps'), list) else w.get('steps', '?')} steps · tools: {', '.join(filter(None, tools)) or '-'} · copied {w.get('fork_count', 0)} times", ""]
+    if not rows:
+        lines.append("No shared workflow matches.")
+    lines.append(f"🔗 {_p1d_page('community')}")
+    return _p1d_text("\n".join(lines))
+
+
+async def _p1d_tool_extras(slug, include):
+    """get_tool_details include=[...]: extra sections from the tool's other site services."""
+    out = []
+    if "use_cases" in include:
+        d = await _p1d_get(f"/tools/{slug}/use-cases/")
+        ucs = [u for u in d.get("use_cases", []) if isinstance(u, dict)]
+        out += ["\n### Use cases on GateOnAI"] + ([f"- {u.get('name') or u.get('title')} → {_p1d_page('use_case', u.get('slug'))}" for u in ucs[:12] if u.get("slug")] or ["- none listed yet"])
+    if "guides" in include:
+        d = await _p1d_get(f"/tools/{slug}/related-posts/")
+        out += ["\n### GateOnAI guides that mention it"] + ([f"- {p.get('title')} ({str(p.get('published_at') or '')[:10]}) → {_p1d_page('blog', p.get('slug'))}" for p in d.get("posts", [])[:6]] or ["- none yet"])
+    if "prompts" in include:
+        d = await _p1d_get(f"/prompts/for-tool/{slug}/")
+        out += ["\n### Prompts for it, by profession"] + ([f"- {p.get('profession_name')}: {p.get('count', 0)} prompts → {_p1d_page('prompts', p.get('profession_slug'))}" for p in d.get("professions", [])[:10]] or ["- none yet"])
+    if "dna" in include:
+        d = await _p1d_get(f"/tools/{slug}/dna/")
+        fmt = lambda v: ", ".join(str(x.get("name") or x.get("type") or x) if isinstance(x, dict) else str(x) for x in v) if isinstance(v, list) else str(v)
+        out += ["\n### Tool DNA (GateOnAI tags)", f"- Takes in: {fmt(d.get('inputs', []))}", f"- Gives out: {fmt(d.get('outputs', []))}",
+                f"- Computed connections: {fmt(d.get('connections'))}", f"- Data date: {d.get('data_date', '?')}",
+                "Input/output tags are assigned automatically; connections are possible hand-overs, not tested integrations."]
+    return out
+
+
+async def _p1d_site_extras(a):
+    out = []
+    try:
+        h = (await _p1d_get("/homepage/", ttl=900)).get("stats", {})
+        for key, label in (("use_cases_live_count", "🎯 Use-case pages"), ("comparisons_count", "⚖️ Comparison pages"),
+                           ("workflow_professions_count", "🧭 Profession workflows"), ("mcp_tools_count", "🔌 Tools with an MCP server listed")):
+            if isinstance(h.get(key), int) and h[key] > 0:
+                out.append(f"{label}: {h[key]:,}")
+    except Exception:
+        pass
+    try:
+        e = await _p1d_get("/eu-stats/", ttl=900)
+        if e.get("checked_at"):
+            out.append(f"🇪🇺 EU / GDPR provider statements last checked: {str(e['checked_at'])[:10]}")
+    except Exception:
+        pass
+    if a.get("include_site_map"):
+        d = await _p1d_get("/site-index/")
+        out += ["", "### Site map (indexed pages by section)"]
+        for s in d.get("sections", []):
+            items = s.get("items", [])
+            sample = ", ".join(BASE_URL + i["url"] for i in items[:3] if isinstance(i, dict) and str(i.get("url", "")).startswith("/"))
+            out.append(f"- **{s.get('title')}**: {len(items)} pages, e.g. {sample}")
+    return out
+
+
+async def _p1d_graph_overview():
+    d = await _p1d_get("/io-graph/overview/")
+    names = {n.get("slug"): n for n in d.get("nodes", []) if isinstance(n, dict)}
+    deg = {}
+    for e in d.get("edges", []):
+        for k in ("source", "target"):
+            deg[e.get(k)] = deg.get(e.get(k), 0) + 1
+    lines = ["## GateOnAI IO-Compatibility Graph - overview",
+             f"{d.get('total_tools', '?')} tools, {d.get('total_edges', '?')} computed connections (from automatically assigned input/output tags; not tested).",
+             "", "### Most connected tools in the overview"]
+    for slug, n in sorted(deg.items(), key=lambda x: -x[1])[:12]:
+        if slug in names:
+            lines.append(f"- **{names[slug].get('name', slug)}** - connections shown: {n} → {BASE_URL}/tools/{slug}")
+    lines += ["", "Call get_compatible_tools with slug=<tool> for one tool's connections.", f"🔗 {_p1d_page('graph')}"]
+    return _p1d_text("\n".join(lines))
+
+
+_P1D_IMPL = {"browse_categories": _p1d_browse_categories, "find_tools_for_task": _p1d_find_tools_for_task,
+             "get_alternatives": _p1d_get_alternatives, "get_ai_stack_page": _p1d_get_ai_stack_page,
+             "get_stack_for_role": _p1d_get_stack_for_role, "get_best_for": _p1d_get_best_for,
+             "read_guides": _p1d_read_guides, "get_community_workflows": _p1d_get_community_workflows}
+
+
+def _p1d_handles(name, arguments):
+    return name in _P1D_IMPL or (name == "get_compatible_tools" and not str(arguments.get("slug") or "").strip())
+
+
+async def _p1d_call(name, arguments):
+    try:
+        if name == "get_compatible_tools":
+            return await _p1d_graph_overview()
+        return await _P1D_IMPL[name](arguments)
+    except Exception as e:
+        logger.error(f"{name} failed: {e}")
+        msg = "the GateOnAI API did not respond in time, please try again" if isinstance(e, httpx.TimeoutException) else (str(e) or type(e).__name__)
+        return _p1d_text(f"Error: {msg}", True)
+
+
+async def _p1d_after(name, arguments, result):
+    """Optional extra sections for get_tool_details (include) and get_site_stats; the default answer is unchanged."""
+    if getattr(result, "is_error", False):
+        return result
+    try:
+        extra = []
+        if name == "get_tool_details" and arguments.get("include"):
+            inc = {str(x) for x in arguments["include"]} if isinstance(arguments["include"], list) else {str(arguments["include"])}
+            slug = _p1d_slug(arguments.get("slug"))
+            if slug:
+                extra = await _p1d_tool_extras(slug, inc)
+        elif name == "get_site_stats":
+            extra = await _p1d_site_extras(arguments)
+        if extra:
+            for block in result.content:
+                if getattr(block, "type", None) == "text":
+                    block.text = block.text + "\n" + "\n".join(extra)
+                    break
+    except Exception as e:
+        logger.error(f"{name} extra sections failed: {e}")
+    return result
+
+
+_P1D_RO = {"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": True}
+_P1D_LIMIT = {"type": "integer", "default": 10, "description": "How many tools / items to return (default 10)"}
+
+
+def _p1d_tool_defs():
+    T = lambda name, title, desc, props, req=(): Tool(name=name, title=title, annotations=_P1D_RO, description=desc,
+                                                       inputSchema={"type": "object", "properties": props, **({"required": list(req)} if req else {})})
+    return [
+        T("browse_categories", "Browse AI Tool Categories",
+          "All GateOnAI categories with their tool counts, or the tools of one category ordered by GateOnAI Score (free_only=true: the category's free-plan list). Same data as the site's category pages. Pricing model only, never prices.",
+          {"category": {"type": "string", "description": "Category slug, e.g. 'ai-agents'. Leave out for the list of categories."},
+           "free_only": {"type": "boolean", "default": False, "description": "Only tools with a free plan (the site's free-tools list)"},
+           "limit": _P1D_LIMIT}),
+        T("find_tools_for_task", "Find AI Tools for a Use Case",
+          "GateOnAI's use-case pages (/ai-tool-for/...): the tools listed for one task such as 'blog writing' or '3d image generation'. Give words or a slug; without a task you get the popular use cases. Pages that do not meet GateOnAI's publishing rule are marked as drafts.",
+          {"task": {"type": "string", "description": "Task words or use-case slug, e.g. 'transcribe meetings' or 'blog-writing'"}, "limit": _P1D_LIMIT}),
+        T("get_alternatives", "Get Alternatives to an AI Tool",
+          "Listed AI tools with a similar purpose to one tool (the site's /alternatives/ page): pricing model, category, GateOnAI Score. GateOnAI does not pick a winner.",
+          {"slug": {"type": "string", "description": "Tool slug, e.g. 'chatgpt', 'notion', 'midjourney'"}, "limit": _P1D_LIMIT}, ["slug"]),
+        T("get_ai_stack_page", "Get an AI Stack Page",
+          "GateOnAI's AI stack pages (/ai-stack-for/...): a step-by-step plan of listed tools for one audience, such as content creators or designers. Without audience you get the list of pages.",
+          {"audience": {"type": "string", "description": "Page slug, e.g. 'content-creators'. Leave out for the list."}}),
+        T("get_stack_for_role", "Get an AI Stack for a Role",
+          "My AI Stack: the listed tools and steps that GateOnAI's My AI Stack page shows for one job role (thousands of roles across sectors). Give a job title; if several roles match, you get their slugs to choose from.",
+          {"role": {"type": "string", "description": "Job title or role slug, e.g. 'podcast producer', 'nurse', 'data-analyst'"}, "limit": _P1D_LIMIT}, ["role"]),
+        T("get_best_for", "Get Top Tools for a Goal or Category",
+          "Top listed tools by GateOnAI Score for one goal (e.g. writing, images, coding) or for one category. Without arguments you get the goals. Scores are GateOnAI's own method, not an industry standard.",
+          {"goal": {"type": "string", "description": "Goal key or words, e.g. 'writing', 'video'"},
+           "category": {"type": "string", "description": "Category slug instead of a goal, e.g. 'ai-agents'"}, "limit": _P1D_LIMIT}),
+        T("read_guides", "Read GateOnAI Guides",
+          "GateOnAI's guides and weekly notes (the blog): list or search them, or read one by slug - sections, the start of the text, the tools it names and the link to the full text.",
+          {"query": {"type": "string", "description": "Words to search titles, summaries and tags"},
+           "slug": {"type": "string", "description": "Guide slug to read one guide"}, "limit": _P1D_LIMIT}),
+        T("get_community_workflows", "Get Shared AI Workflows",
+          "Workflow boards shared on GateOnAI (by GateOnAI or by visitors who chose to share them): title, steps, tools and how often they were copied. No personal data.",
+          {"query": {"type": "string", "description": "Words to filter by title, description or profession"}, "limit": _P1D_LIMIT}),
+    ]
+
+
+def _p1d_extend_tools(tools):
+    """Adds the P1d tools and the optional inputs of three existing tools (their default answers do not change)."""
+    for t in tools:
+        props = (t.input_schema or {}).setdefault("properties", {})
+        if t.name == "get_tool_details":
+            props["include"] = {"type": "array", "items": {"type": "string", "enum": ["use_cases", "guides", "prompts", "dna"]},
+                                "description": "Optional extra sections: use_cases (use-case pages listing it), guides (GateOnAI guides that mention it), prompts (prompt counts by profession), dna (input/output tags and connections)"}
+        elif t.name == "get_site_stats":
+            props["include_site_map"] = {"type": "boolean", "default": False, "description": "Also list the site's sections with page counts and example links"}
+        elif t.name == "get_compatible_tools":
+            t.input_schema.pop("required", None)
+            t.description += " Without a slug: an overview of the whole graph and its most connected tools."
+    tools.extend(_p1d_tool_defs())
+    return tools
 
 
 async def _call_tool_impl(name, arguments):
@@ -784,7 +1325,7 @@ async def _call_tool_impl(name, arguments):
                 lines.append(f"  → {BASE_URL}/tools/{s['slug']}")
             lines.append(f"\n🔗 Open or clone this board (free, no account). The board is contained in the link itself; "
                          f"GateOnAI does not store it: {url}")
-            lines.append(f"\n_Generated automatically from GateOnAI catalog data. Tool availability, features and pricing change often - verify with each provider. Terms: {BASE_URL}/terms_")
+            lines.append(f"\n_Generated automatically from GateOnAI catalog data. Tool availability, features and pricing change often - check with each provider. Terms: {BASE_URL}/terms_")
             return CallToolResult(content=[TextContent(type="text", text="\n".join(lines))])
         elif name == "analyze_ai_stack":
             slugs = [str(s).strip().lower() for s in (arguments.get("tool_slugs") or []) if str(s).strip()][:40]
@@ -830,7 +1371,7 @@ async def _call_tool_impl(name, arguments):
                     lines.append(f"_My AI Stack DNA used the first {len(s['tools'])} listed tools (its limit is {s.get('max_tools', len(s['tools']))})._")
                 lines.append(f"🧬 See this stack animated and share it: {BASE_URL}{s['share']['page']}")
             lines.append(f"\n🔗 Explore and connect these tools visually: {BASE_URL}/workbench")
-            lines.append(f"\n_Provided as is, for general information only, without any warranty; not professional or purchasing advice. Verify with each provider. Terms: {BASE_URL}/terms_")
+            lines.append(f"\n_Provided as is, for general information only, without any warranty; not professional or purchasing advice. Check with each provider. Terms: {BASE_URL}/terms_")
             return CallToolResult(content=[TextContent(type="text", text="\n".join(lines))])
         elif name == "compare_ai_tools":
             s1=arguments.get("tool1_slug","").lower().strip(); s2=arguments.get("tool2_slug","").lower().strip()
@@ -846,9 +1387,8 @@ async def _call_tool_impl(name, arguments):
             d=await _get(f"/compare/{s1}/{s2}/")
             t1=d.get("tool1",{}); t2=d.get("tool2",{})
             lines=[f"## {t1.get('name',s1)} vs {t2.get('name',s2)}\n### Tool 1\n{_fmt(t1,True)}\n### Tool 2\n{_fmt(t2,True)}"]
-            if d.get("recommendation"): lines.append(f"\n### 🏆 Recommendation\n{d['recommendation']}")
             sc1=t1.get("gateonai_score",0) or 0; sc2=t2.get("gateonai_score",0) or 0
-            if sc1 and sc2: lines.append(f"\n**Winner:** {t1.get('name') if sc1>=sc2 else t2.get('name')} ({max(sc1,sc2)}/100)")
+            lines.append("\n_GateOnAI does not pick a winner. The GateOnAI Score follows GateOnAI's own automatic method, not a universal ranking._")  # 2026-11-25 P1a: no winner
             lines.append(f"\n🔗 {BASE_URL}/compare/{s1}/{s2}")
             return CallToolResult(content=[TextContent(type="text",text="\n".join(lines))])
         elif name == "get_tool_details":
@@ -859,6 +1399,13 @@ async def _call_tool_impl(name, arguments):
             if d.get("cons"):
                 c=d["cons"] if isinstance(d["cons"],str) else " | ".join(d["cons"][:3])
                 lines.append(f"\n**Cons:** {c}")
+            pdocs=d.get("provider_docs")  # 2026-12-02 (#59): same box as the tool page
+            if pdocs and pdocs.get("links"):
+                lines.append(f"\n### {pdocs.get('title')}")
+                lines.append(" · ".join(f"[{l.get('label')}]({l.get('url')})" for l in pdocs["links"]))
+                lines.append(pdocs.get("intro", ""))
+                for q in pdocs.get("questions") or []: lines.append(f"- {q}")
+                lines.append(f"_{pdocs.get('note', '')}_")
             faq=d.get("faq",[])
             if faq:
                 lines.append("\n### FAQ")
@@ -1009,7 +1556,7 @@ async def _call_tool_impl(name, arguments):
             ]
             for i, wf in enumerate(workflows, 1):
                 steps = wf.get("steps", [])
-                lines.append(f"## Option {i} — {len(steps)} step{'s' if len(steps) != 1 else ''} (quality score: {wf.get('score', 0):.0f})")
+                lines.append(f"## Option {i} — {len(steps)} step{'s' if len(steps) != 1 else ''} (path score: {wf.get('score', 0):.0f})")
                 for s in steps:
                     connects = s.get("connects_via", [])
                     connects_str = f" (connects via: {', '.join(connects)})" if connects else ""
@@ -1141,6 +1688,8 @@ async def _call_tool_impl(name, arguments):
                     if t.get("tagline"): lines.append(f"  {t['tagline']}")
                     if t.get("slug"): lines.append(f"  → {BASE_URL}/tools/{t['slug']}")
                 lines.append("")
+            if d.get("indexable") is False:  # 2026-11-25 P1a: same rule as the page (noindex)
+                lines.append("_This plan does not meet GateOnAI's publishing rule yet (its page is not indexed): treat it as a draft._\n")
             lines.append(f"🔗 {BASE_URL}/workflows/{prof}")
             return CallToolResult(content=[TextContent(type="text",text="\n".join(lines))])
         else:
@@ -1150,26 +1699,28 @@ async def _call_tool_impl(name, arguments):
         msg = str(e) or ("the GateOnAI API did not respond in time, please try again" if isinstance(e, httpx.TimeoutException) else type(e).__name__)
         return CallToolResult(content=[TextContent(type="text", text=f"Error: {msg}")], isError=True)
 
-# GateOnAI data/scores are independent editorial assessment, not a
+# GateOnAI data/scores come from GateOnAI's own automatic method, not a
 # guarantee or certification - this notice is embedded directly in every
 # MCP tool response (not only shown on the website) so the reminder
 # travels with the data itself, regardless of how a downstream AI agent
 # processes, summarizes, or re-presents it to its own end user.
 _DISCLAIMER = (
-    "\n\n---\n⚠️ GateOnAI data (scores, descriptions, categorisation) is "
-    "independent, algorithmic assessment based on publicly available "
-    "information at the time of scoring - not a guarantee, warranty, or "
-    "certification. Verify independently before relying on it for any "
-    "decision."
+    "\n\n---\nGateOnAI data (scores, descriptions, categories) comes from GateOnAI's own automatic method, "
+    "based on public information, mostly the provider's own website, at the time of the check. It is not a "
+    "guarantee, warranty or certification. Check with the provider before relying on it for any decision."
 )
 
-@server.call_tool()
-async def call_tool(name, arguments):
+async def call_tool(ctx, params):
+    name, arguments = params.name, (params.arguments or {})
     # Record usage first (independent of whether the call itself
     # succeeds or fails below) - a failed call is still a real signal
     # that someone is actively using this tool.
-    asyncio.create_task(_record_tool_call(name, _client_label()))
-    result = await _call_tool_impl(name, arguments)
+    asyncio.create_task(_record_tool_call(name, _client_label(ctx)))
+    if _p1d_handles(name, arguments):  # 2026-11-26 P1d
+        result = await _p1d_call(name, arguments)
+    else:
+        result = await _call_tool_impl(name, arguments)
+    result = await _p1d_after(name, arguments, result)
     try:
         for block in result.content:
             if getattr(block, "type", None) == "text":
@@ -1178,25 +1729,29 @@ async def call_tool(name, arguments):
         logger.error(f"failed to append disclaimer: {e}")
     text = "\n".join(b.text for b in result.content if getattr(b, "type", None) == "text")
     links = [u.rstrip(".,;:_*") for u in _LINK_RE.findall(text)]
-    result.structuredContent = {"tool": name, "markdown": text, "links": list(dict.fromkeys(links))[:50],
-                                "is_error": bool(getattr(result, "isError", False))}
+    result.structured_content = {"tool": name, "markdown": text, "links": list(dict.fromkeys(links))[:50],
+                                 "is_error": bool(getattr(result, "is_error", False))}
     return result
 
+_PUBLIC_1H = CacheHint(ttl_ms=3600000, scope="public")  # lists change only with a release
+server = Server(
+    "gateonai", version=SERVER_VERSION, instructions=SERVER_INSTRUCTIONS, website_url=BASE_URL,
+    cache_hints={"tools/list": _PUBLIC_1H, "prompts/list": _PUBLIC_1H, "resources/list": _PUBLIC_1H,
+                 "resources/templates/list": _PUBLIC_1H, "server/discover": _PUBLIC_1H},
+    on_list_tools=list_tools, on_call_tool=call_tool, on_list_resources=list_resources,
+    on_read_resource=read_resource, on_subscribe_resource=subscribe_resource,
+    on_unsubscribe_resource=unsubscribe_resource, on_list_prompts=list_prompts, on_get_prompt=get_prompt,
+)
+
 def _get_init_opts():
-    capabilities = server.get_capabilities(
-        notification_options=NotificationOptions(),
-        experimental_capabilities={},
-    )
+    opts = server.create_initialization_options()
+    capabilities = opts.capabilities
     # The installed mcp SDK hardcodes subscribe=False in get_capabilities();
     # override it here since we do implement subscribe_resource/
     # unsubscribe_resource handlers and genuinely support subscriptions.
     if capabilities.resources is not None:
         capabilities.resources.subscribe = True
-    return InitializationOptions(
-        server_name="gateonai",
-        server_version=SERVER_VERSION,
-        capabilities=capabilities,
-    )
+    return opts
 
 async def main():
     transport="stdio"; port=8765
@@ -1221,12 +1776,13 @@ async def main():
         async def handle_sse(request):
             async with sse.connect_sse(request.scope, request.receive, request._send) as streams:
                 await server.run(streams[0], streams[1], _get_init_opts())
+            return Response()  # 2026-11-26 P2: Starlette needs a response when the SSE client leaves
 
         # Streamable HTTP (new standard)
         from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
         session_manager = StreamableHTTPSessionManager(
             app=server,
-            json_response=False,
+            json_response=True,  # 2026-11-26 P2: plain JSON answers; clients that accept only application/json work too
             stateless=True,
         )
 
@@ -1252,7 +1808,7 @@ async def main():
             ]
         )
 
-        cfg = uvicorn.Config(app, host="0.0.0.0", port=port, log_level="warning")
+        cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")  # 2026-11-25: nginx is the only way in
         await uvicorn.Server(cfg).serve()
     else:
         async with stdio.stdio_server() as (r,w):
