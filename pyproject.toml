@@ -1,4 +1,4 @@
-﻿[project]
+[project]
 name = "gateonai-mcp-server"
 version = "2.1.0"
 description = "MCP server for GateOnAI: search thousands of listed AI tools, build shareable AI workflow boards, analyze tool stacks, compare tools and find tools whose providers publish GDPR or EU-hosting information"
@@ -22,3 +22,13 @@ Issues = "https://github.com/giorgio44/gateonai-mcp-server/issues"
 
 [project.scripts]
 gateonai-mcp = "gateonai_mcp_server:main_sync"
+
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["gateonai_mcp_server.py"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["gateonai_mcp_server.py", "README.md", "LICENSE", "CHANGELOG.md", "pyproject.toml"]
