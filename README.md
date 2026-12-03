@@ -11,7 +11,7 @@
 
 **The official MCP server for [GateOnAI](https://www.gateonai.com) — the AI Decision Platform for Business.**
 
-Connect Claude, Cursor, Windsurf, and any MCP-compatible AI client to a live database of **thousands of listed AI tools**, a graph of **millions of computed tool connections** (from automatically assigned input/output tags; not tested), and a prompt library of **thousands of prompts across dozens of professions**.
+Connect Claude, Cursor, Windsurf, and any MCP-compatible AI client to a live database of **thousands of listed AI tools**, a graph of **computed tool connections** (from automatically assigned input/output tags; not tested), and a prompt library of **thousands of prompts across dozens of professions**.
 
 No API key required. No registration. Works out of the box.
 

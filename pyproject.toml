@@ -1,6 +1,6 @@
 [project]
 name = "gateonai-mcp-server"
-version = "2.1.1"
+version = "2.1.1.post1"
 description = "MCP server for GateOnAI: search thousands of listed AI tools, build shareable AI workflow boards, analyze tool stacks, compare tools and find tools whose providers publish GDPR or EU-hosting information"
 readme = "README.md"
 license = { text = "MIT" }

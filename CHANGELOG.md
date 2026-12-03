@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.1.post1 - 2026-12-03
+
+### Changed
+- README only: the connection graph is described without a fixed size (the live count is in the badge). No code change.
+
 ## 2.1.1 - 2026-12-03 (the hosted server at gateonai.com runs this code)
 
 ### Changed
