@@ -1,5 +1,7 @@
 # GateOnAI MCP Server
 
+<!-- mcp-name: io.github.giorgio44/gateonai-mcp -->
+
 [![Release](https://img.shields.io/github/v/release/giorgio44/gateonai-mcp-server?label=release&color=6c63ff)](https://modelcontextprotocol.io)
 [![PyPI](https://img.shields.io/pypi/v/gateonai-mcp-server?color=6c63ff)](https://pypi.org/project/gateonai-mcp-server/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://python.org)

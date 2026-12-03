@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.1.post2 - 2026-12-03
+
+- README: ownership line for the official MCP Registry (`mcp-name: io.github.giorgio44/gateonai-mcp`), so the registry entry can list
+  this PyPI package next to the hosted endpoint. No code change.
+
 ## 2.1.1.post1 - 2026-12-03
 
 ### Changed
