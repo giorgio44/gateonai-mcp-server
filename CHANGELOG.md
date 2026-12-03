@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.1 - 2026-12-03 (the hosted server at gateonai.com runs this code)
+
+### Changed
+- Plainer wording in the tool and prompt descriptions (no promotional words). Tool names, inputs and outputs are unchanged.
+- README: install from PyPI (`pip install gateonai-mcp-server`, `uvx --from gateonai-mcp-server gateonai-mcp`) or use the hosted endpoint `https://www.gateonai.com/mcp/`; live counts are no longer written as fixed numbers.
+- Publishing workflow uses GitHub Actions versions that run on Node.js 24.
+
 ## 2.1.0 - 2026-12-02 (the hosted server at gateonai.com runs this code)
 
 ### Changed

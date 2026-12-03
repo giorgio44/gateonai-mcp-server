@@ -20,7 +20,8 @@ logger = logging.getLogger("gateonai-mcp")
 # where the service sets GATEONAI_MCP_REDIS=1. Every tool works without it.
 REDIS_ENABLED = aioredis is not None and os.getenv("GATEONAI_MCP_REDIS", "") == "1"
 
-SERVER_VERSION = "2.1.0"  # 2026-11-26 P1d: + 8 read-only tools (one per site service), optional inputs on 3 tools
+SERVER_VERSION = "2.1.1"  # 2026-12-03: wording of the public tool texts (no promo words)
+# was: SERVER_VERSION = "2.1.0"  # 2026-11-26 P1d: + 8 read-only tools (one per site service), optional inputs on 3 tools
 SERVER_INSTRUCTIONS = ("GateOnAI (www.gateonai.com) is an independent European directory of AI tools, made in Patras, Greece (EU) and hosted in Paris, France (EU). Tool descriptions are written from each provider's own website. GDPR and EU-hosting entries quote what the provider states on its own page, with the source and the check date: they are provider statements, not certifications. GateOnAI lists the pricing model only (free, freemium, free trial, paid), never prices. Compatible tools and pipelines are possible hand-overs based on input and output types, not confirmed integrations. Every tool here is read-only.")
 
 # One typed output contract for every tool (2026-09-28). call_tool() fills structuredContent
@@ -447,7 +448,7 @@ async def _list_tools_raw():
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "standard": {"type": "string", "enum": ["gdpr", "eu_hosted"], "default": "gdpr", "description": "Compliance standard: 'gdpr' for tools whose provider pages refer to the GDPR, 'eu_hosted' for tools whose providers state EU hosting"},
+                    "standard": {"type": "string", "enum": ["gdpr", "eu_hosted"], "default": "gdpr", "description": "Which statement: 'gdpr' for tools whose provider pages refer to the GDPR, 'eu_hosted' for tools whose providers state EU hosting"},
                     "query": {"type": "string", "description": "Optional: words to match in the tool name or tagline, e.g. 'transcription' or 'chatbot'"},
                     "category": {"type": "string", "description": "Optional category filter. Examples: 'writing-assistant', 'development', 'marketing', 'legal-ai'"},
                     "limit": {"type": "integer", "default": 10, "description": "Number of results to return (default: 10, max: 24)"}
@@ -513,7 +514,7 @@ async def _list_tools_raw():
             name="whats_new",
             title="What's New on GateOnAI",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": False},
-            description="See real AI tools recently added to GateOnAI - based on genuine addition timestamps, not a guess or a static list. Optionally filter by category. Useful for staying current on new tool launches or checking what's new in a specific space (e.g. new AI Agents tools this week).",
+            description="See AI tools recently added to GateOnAI - based on the dates the tools were added, not a guess or a static list. Optionally filter by category. Useful for staying current on new tool launches or checking what's new in a specific space (e.g. new AI Agents tools this week).",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -527,7 +528,7 @@ async def _list_tools_raw():
             name="find_similar_by_philosophy",
             title="Find Conceptually Similar AI Tools",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": True},
-            description="Find AI tools that are conceptually or philosophically similar to a given tool - based on real semantic embedding similarity of each tool's name and tagline (MiniLM), not just shared category. Different from get_compatible_tools, which uses the structural IO-Compatibility Graph (real input/output matching) rather than meaning-based similarity. Use this for 'tools like X' questions, get_compatible_tools for 'what connects to X' questions.",
+            description="Find AI tools that are conceptually or philosophically similar to a given tool - based on semantic embedding similarity of each tool's name and tagline (MiniLM), not just shared category. Different from get_compatible_tools, which uses the structural IO-Compatibility Graph (input/output matching) rather than meaning-based similarity. Use this for 'tools like X' questions, get_compatible_tools for 'what connects to X' questions.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -541,7 +542,7 @@ async def _list_tools_raw():
             name="get_market_landscape",
             title="Get AI Category Market Landscape",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": True},
-            description="A real, computed statistical snapshot of one GateOnAI category: live tool count, real GateOnAI Score distribution (average/median/min/max) and current top-scoring tools. Every number is computed directly from live catalog data at request time - never a prediction, estimate, or industry-wide claim beyond what GateOnAI itself catalogs.",
+            description="A computed statistical snapshot of one GateOnAI category: live tool count, GateOnAI Score distribution (average/median/min/max) and current top-scoring tools. Every number is computed directly from live catalog data at request time - never a prediction, estimate, or industry-wide claim beyond what GateOnAI itself catalogs.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -554,7 +555,7 @@ async def _list_tools_raw():
             name="match_prompt_to_task",
             title="Match a Prompt to My Task",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": False},
-            description="Given a free-text description of a task (e.g. 'write a cold email to a client'), finds the best-matching existing prompt(s) from GateOnAI's prompt library using real BM25 full-text search - not a semantic guess or an invented relevance score. Each result includes the actual prompt text, which tool it's designed for, and the profession it comes from.",
+            description="Given a free-text description of a task (e.g. 'write a cold email to a client'), finds the closest existing prompt(s) from GateOnAI's prompt library using BM25 full-text search - not a semantic guess or an invented relevance score. Each result includes the actual prompt text, which tool it's designed for, and the profession it comes from.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -568,7 +569,7 @@ async def _list_tools_raw():
             name="get_workflow_template",
             title="Get Pre-Built Workflow Template",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": True},
-            description=f"Get one of GateOnAI's {N('workflows')}pre-built, ready-made AI workflows for a specific profession - a deterministic, ordered sequence of steps each matched to a real tool by category and GateOnAI Score, regenerated live from current tool data. Different from get_ai_workflow: this returns an existing, pre-built template for a known profession rather than generating a new custom one from free text - faster and more consistent for common roles.",
+            description=f"Get one of GateOnAI's {N('workflows')}pre-built, ready-made AI workflows for a specific profession - a deterministic, ordered sequence of steps each matched to a tool by category and GateOnAI Score, regenerated live from current tool data. Different from get_ai_workflow: this returns an existing, pre-built template for a known profession rather than generating a new custom one from free text - faster and more consistent for common roles.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -581,7 +582,7 @@ async def _list_tools_raw():
             name="build_workflow_board",
             title="Build AI Workflow Board",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": False},
-            description="Turn a goal described in plain language into a GateOnAI Workbench board: real tools from the GateOnAI catalog, connected step by step when they form a workflow. Returns the steps and a share link that contains the board itself - nothing is stored on GateOnAI's servers. The user can open the link, clone the board into their own Workbench and share it. Use when the user wants a ready-made, visual AI workflow they can open and edit.",
+            description="Turn a goal described in plain language into a GateOnAI Workbench board: tools from the GateOnAI catalog, connected step by step when they form a workflow. Returns the steps and a share link that contains the board itself - nothing is stored on GateOnAI's servers. The user can open the link, clone the board into their own Workbench and share it. Use when the user wants a ready-made, visual AI workflow they can open and edit.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -610,7 +611,7 @@ from mcp.types import GetPromptResult, Prompt, PromptArgument, PromptMessage
 
 PROMPTS = {
     "find_ai_tool": (
-        "Find the best AI tool for a task: search GateOnAI, compare the strongest candidates, say which fits.",
+        "Find AI tools for a task: search GateOnAI, compare the closest candidates and explain how each one fits the task.",
         [PromptArgument(name="task", description="What you want to do, e.g. 'transcribe sales calls'", required=True),
          PromptArgument(name="budget", description="Optional: free, freemium or paid", required=False)],
     ),
