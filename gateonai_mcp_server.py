@@ -1,6 +1,6 @@
 import contextlib
 #!/usr/bin/env python3
-import asyncio, sys, os, re, logging, uuid, json, datetime, zlib, base64
+import asyncio, sys, os, re, logging, uuid, json, datetime, zlib, base64, contextvars
 import httpx
 from mcp.server import Server
 from mcp.server.caching import CacheHint  # 2026-11-26 P2: SDK 2.x (protocol 2026-07-28)
@@ -20,9 +20,11 @@ logger = logging.getLogger("gateonai-mcp")
 # where the service sets GATEONAI_MCP_REDIS=1. Every tool works without it.
 REDIS_ENABLED = aioredis is not None and os.getenv("GATEONAI_MCP_REDIS", "") == "1"
 
-SERVER_VERSION = "2.1.1"  # 2026-12-03: wording of the public tool texts (no promo words)
+SERVER_VERSION = "2.3.0"  # 2026-12-18: MCP App (ui://gateonai/shortlist.html) for shortlist_tools
+# was: SERVER_VERSION = "2.2.0"  # 2026-12-18: provenance on answers + shortlist_tools; instructions without "independent"
+# was: SERVER_VERSION = "2.1.1"  # 2026-12-03: wording of the public tool texts (no promo words)
 # was: SERVER_VERSION = "2.1.0"  # 2026-11-26 P1d: + 8 read-only tools (one per site service), optional inputs on 3 tools
-SERVER_INSTRUCTIONS = ("GateOnAI (www.gateonai.com) is an independent European directory of AI tools, made in Patras, Greece (EU) and hosted in Paris, France (EU). Tool descriptions are written from each provider's own website. GDPR and EU-hosting entries quote what the provider states on its own page, with the source and the check date: they are provider statements, not certifications. GateOnAI lists the pricing model only (free, freemium, free trial, paid), never prices. Compatible tools and pipelines are possible hand-overs based on input and output types, not confirmed integrations. Every tool here is read-only.")
+SERVER_INSTRUCTIONS = ("GateOnAI (www.gateonai.com) is a European directory of AI tools, made in Patras, Greece (EU) and hosted in Paris, France (EU). Tool descriptions are written from each provider's own website. GDPR and EU-hosting entries quote what the provider states on its own page, with the source and the check date: they are provider statements, not certifications. GateOnAI lists the pricing model only (free, freemium, free trial, paid), never prices. Compatible tools and pipelines are possible hand-overs based on input and output types, not confirmed integrations. Every tool here is read-only.")
 
 # One typed output contract for every tool (2026-09-28). call_tool() fills structuredContent
 # from the final text in ONE place, so no tool can drift from it; the text content is unchanged
@@ -34,6 +36,9 @@ OUTPUT_SCHEMA = {
         "markdown": {"type": "string", "description": "The full result as Markdown (same as the text content), including GateOnAI's disclaimer"},
         "links": {"type": "array", "items": {"type": "string"}, "description": "gateonai.com URLs referenced in the result, in order of appearance"},
         "is_error": {"type": "boolean", "description": "True if the tool could not complete the request"},
+        "provenance": {"type": "array", "description": "2026-12-18: where the facts come from: url, type (provider_site, provider_statement, registry, gateonai_rule), label, checked_at (YYYY-MM-DD or null). Provider statements are not checks by GateOnAI.", "items": {"type": "object", "properties": {"url": {"type": "string"}, "type": {"type": "string"}, "label": {"type": "string"}, "checked_at": {"type": ["string", "null"]}}, "required": ["url", "type"]}},
+        "shortlist": {"type": "object", "description": "2026-12-18 shortlist_tools only: title, filters, note, empty"},
+        "items": {"type": "array", "items": {"type": "object"}, "description": "2026-12-18 shortlist_tools only: name, slug, pricing, tagline, reasons, url (data for the MCP App view)"},
     },
     "required": ["tool", "markdown", "links", "is_error"],
     "additionalProperties": False,
@@ -158,6 +163,7 @@ _COUNTED_TOOLS = frozenset({
     # 2026-11-26 P1d
     "browse_categories", "find_tools_for_task", "get_alternatives", "get_ai_stack_page",
     "get_stack_for_role", "get_best_for", "read_guides", "get_community_workflows",
+    "shortlist_tools",  # 2026-12-18
 })
 
 
@@ -180,7 +186,7 @@ async def _record_invalid_call(client: str) -> None:
 async def _record_tool_call(name: str, client: str = "unknown") -> None:
     if not REDIS_ENABLED:
         return
-    if client.startswith("gateonai-"):  # our own check scripts
+    if client.startswith("gateonai-"):  # our own scripts, e.g. /root/compare_search.py
         return
     if name not in _COUNTED_TOOLS:
         await _record_invalid_call(client)
@@ -246,6 +252,12 @@ AVAILABLE_RESOURCES = [
         ),
         mimeType="application/json",
     ),
+    Resource(  # 2026-12-18 MCP App view for shortlist_tools (no outside requests, default CSP)
+        uri="ui://gateonai/shortlist.html",
+        name="GateOnAI shortlist view",
+        description="Interactive view of a shortlist_tools result: tools, reasons and sources.",
+        mimeType="text/html;profile=mcp-app",
+    ),
 ]
 
 
@@ -260,6 +272,10 @@ async def read_resource(ctx, params):
         return ReadResourceResult(contents=[TextResourceContents(uri=uri, mimeType="application/json",
                                                                  text=json.dumps(data.get("results", []), indent=2))],
                                   ttlMs=300000, cacheScope="public")  # 2026-11-26 P2: fresh for 5 min
+    if uri == SHORTLIST_UI_URI:  # 2026-12-18 MCP App view
+        return ReadResourceResult(contents=[TextResourceContents(uri=uri, mimeType=SHORTLIST_UI_MIME, text=SHORTLIST_HTML,
+                                                                 **{"_meta": {"ui": {"prefersBorder": True}}})],
+                                  ttlMs=3600000, cacheScope="public")
     raise ValueError(f"Unknown resource URI: {uri}")
 
 
@@ -665,6 +681,8 @@ async def list_tools(ctx, params):
     """Every tool declares the same output contract (OUTPUT_SCHEMA), filled in call_tool()."""
     result = await _list_tools_raw()
     _p1d_extend_tools(result.tools)  # 2026-11-26 P1d
+    if not any(t.name == 'shortlist_tools' for t in result.tools):
+        result.tools.append(_shortlist_tool_def())  # 2026-12-18
     for t in result.tools:
         t.output_schema = OUTPUT_SCHEMA
     return result
@@ -1450,6 +1468,7 @@ async def _call_tool_impl(name, arguments):
                 text, page = (r.get(f"{key}_text") or "").strip(), r.get(f"{key}_page") or ""
                 if text: lines.append(f'  Provider statement: "{text[:300]}{"…" if len(text) > 300 else ""}"')
                 if page: lines.append(f"  Source page: {page}")
+                if page: _prov_add(page, "provider_statement", ("EU hosting statement: " if key == "eu" else "GDPR reference: ") + str(r.get("name", "")), r.get("checked_at"))  # 2026-12-18
                 if r.get("checked_at"): lines.append(f"  Checked automatically on: {r['checked_at']}")
                 if r.get("slug"): lines.append(f"  → {BASE_URL}/tools/{r['slug']}")
                 lines.append("")
@@ -1711,17 +1730,242 @@ _DISCLAIMER = (
     "guarantee, warranty or certification. Check with the provider before relying on it for any decision."
 )
 
+# ── 2026-12-18 "leap" step 1 (claude/mcp-leap-baseline-2026-12-18.md): provenance + shortlist_tools ──
+# provenance: an answer can carry where each fact comes from: url, type, label, checked_at. Types:
+# provider_site (the provider's own website), provider_statement (a sentence quoted from a provider page),
+# registry (official MCP Registry), gateonai_rule (GateOnAI's own published method). Never "verified".
+_PROV = contextvars.ContextVar("gai_prov", default=None)
+_PROV_TYPES = {"description": "provider_site", "website": "provider_site", "gdpr": "provider_statement",
+               "eu": "provider_statement", "mcp": "registry"}
+
+
+def _prov_add(url, kind, label="", checked_at=None):
+    lst = _PROV.get()
+    if lst is None or not url or not str(url).startswith(("https://", "http://")):
+        return
+    item = {"url": str(url)[:500], "type": kind, "label": str(label)[:200],
+            "checked_at": str(checked_at)[:10] if checked_at else None}
+    if item not in lst and len(lst) < 50:
+        lst.append(item)
+
+
+async def _prov_after(name, arguments, result):
+    """get_tool_details: add the tool's Sources (same data as the Sources box on the tool page) + provenance."""
+    if name != "get_tool_details" or getattr(result, "is_error", False):
+        return result
+    slug = _p1d_slug(arguments.get("slug"))
+    if not slug:
+        return result
+    try:
+        d = await _p1d_get(f"/tools/{slug}/", ttl=600)
+    except Exception as e:
+        logger.warning(f"sources for {slug} failed: {e}")
+        return result
+    lines = []
+    for s in (d.get("sources") or [])[:12]:
+        if not isinstance(s, dict):
+            continue
+        url, date, label, text = s.get("url") or "", s.get("date") or "", s.get("label") or "", s.get("text") or ""
+        line = f"- {label}: {text}"
+        if url:
+            line += f" ({url})"
+        if date:
+            line += f", {date}"
+        lines.append(line)
+        _prov_add(url, _PROV_TYPES.get(s.get("key"), "gateonai_rule"), f"{label}: {text}", date)
+    if lines:
+        for block in result.content:
+            if getattr(block, "type", None) == "text":
+                block.text = block.text + "\n\n### Sources\n" + "\n".join(lines)
+                break
+    return result
+
+
+_SHORTLIST_PRICING = ("any", "has_free_plan", "paid")
+
+
+SHORTLIST_UI_URI = "ui://gateonai/shortlist.html"
+SHORTLIST_UI_MIME = "text/html;profile=mcp-app"
+_SL = contextvars.ContextVar("gai_sl", default=None)
+SHORTLIST_HTML = '<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<title>GateOnAI shortlist</title>\n<style>\n:root{--bg:#ffffff;--card:#f7f7fb;--tx:#16181d;--mu:#5b6478;--bd:#e3e5ee;--ac:#4c3ed9;--chip:#eceafe}\n:root[data-theme=dark]{--bg:#0f1117;--card:#171a23;--tx:#e6e8ef;--mu:#a3abbd;--bd:#262a36;--ac:#a59fff;--chip:#24213f}\n@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0f1117;--card:#171a23;--tx:#e6e8ef;--mu:#a3abbd;--bd:#262a36;--ac:#a59fff;--chip:#24213f}}\n*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}\nmain{padding:14px 14px 10px}\nh1{font-size:15px;margin:0 0 2px}.sub{color:var(--mu);font-size:12px;margin:0 0 12px}\n.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px 14px;margin:0 0 10px}\n.top{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}.name{font-weight:700;font-size:15px}\n.chip{background:var(--chip);color:var(--ac);border-radius:999px;padding:1px 8px;font-size:11px;font-weight:600}\n.tag{color:var(--mu);margin:4px 0 6px}ul{margin:4px 0 8px;padding-left:18px}li{margin:3px 0}\nbutton.link{background:none;border:0;padding:0;color:var(--ac);text-decoration:underline;cursor:pointer;font:inherit}\nbutton.open{margin-top:2px;background:var(--ac);color:#fff;border:0;border-radius:8px;padding:6px 10px;font-weight:600;cursor:pointer;font-size:13px}\n:root[data-theme=dark] button.open{color:#0f1117}\n.empty,.note{color:var(--mu);font-size:12px}.src{font-size:12px;color:var(--mu)}.src li{margin:2px 0}\ndetails{margin-top:8px}summary{cursor:pointer;color:var(--mu);font-size:12px}\n</style></head>\n<body><main id="app"><p class="sub" id="status">Loading the shortlist…</p></main>\n<script>\n(function () {\n  "use strict";\n  var nextId = 1, pending = {}, app = document.getElementById("app");\n  function send(msg) { window.parent.postMessage(msg, "*"); }\n  function request(method, params) {\n    var id = nextId++;\n    return new Promise(function (resolve, reject) {\n      pending[id] = { resolve: resolve, reject: reject };\n      send({ jsonrpc: "2.0", id: id, method: method, params: params || {} });\n    });\n  }\n  function notify(method, params) { send({ jsonrpc: "2.0", method: method, params: params || {} }); }\n  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }\n  function isWeb(u) { return /^https?:\\/\\//i.test(u || ""); }\n  function openLink(url) { if (isWeb(url)) request("ui/open-link", { url: url }).catch(function () {}); }\n  function linkify(parent, text) {\n    var re = /(https?:\\/\\/[^\\s)",]+)/g, last = 0, m;\n    while ((m = re.exec(text))) {\n      parent.appendChild(document.createTextNode(text.slice(last, m.index)));\n      var url = m[1].replace(/[.;:]+$/, ""), b = el("button", "link", url.replace(/^https?:\\/\\/(www\\.)?/, ""));\n      b.type = "button"; b.addEventListener("click", function (u) { return function () { openLink(u); }; }(url));\n      parent.appendChild(b); last = m.index + m[1].length;\n    }\n    parent.appendChild(document.createTextNode(text.slice(last)));\n  }\n  function applyTheme(ctx) { if (ctx && (ctx.theme === "dark" || ctx.theme === "light")) document.documentElement.setAttribute("data-theme", ctx.theme); }\n  var lastH = 0;\n  function reportSize() { var h = Math.ceil(app.getBoundingClientRect().height); if (h && h !== lastH) { lastH = h; notify("ui/notifications/size-changed", { width: Math.ceil(app.getBoundingClientRect().width), height: h }); } }\n  function render(result) {\n    var sc = (result && result.structuredContent) || {}, items = Array.isArray(sc.items) ? sc.items : null;\n    app.textContent = "";\n    if (result && result.isError) { app.appendChild(el("p", "empty", (sc.markdown || "The shortlist could not be made.").split("\\n---\\n")[0])); reportSize(); return; }\n    var head = sc.shortlist || {};\n    app.appendChild(el("h1", null, head.title || "Shortlist"));\n    if (head.filters) app.appendChild(el("p", "sub", head.filters));\n    if (!items || !items.length) {\n      app.appendChild(el("p", "empty", head.empty || "No tool matches all filters."));\n    } else {\n      items.forEach(function (it) {\n        var c = el("div", "card"), top = el("div", "top");\n        top.appendChild(el("span", "name", it.name || "?"));\n        if (it.pricing) top.appendChild(el("span", "chip", it.pricing));\n        c.appendChild(top);\n        if (it.tagline) c.appendChild(el("div", "tag", it.tagline));\n        var ul = el("ul");\n        (it.reasons || []).forEach(function (r) { var li = el("li"); linkify(li, String(r)); ul.appendChild(li); });\n        c.appendChild(ul);\n        if (isWeb(it.url)) { var b = el("button", "open", "Open on GateOnAI"); b.type = "button"; b.addEventListener("click", function () { openLink(it.url); }); c.appendChild(b); }\n        app.appendChild(c);\n      });\n    }\n    var prov = Array.isArray(sc.provenance) ? sc.provenance : [];\n    if (prov.length) {\n      var d = el("details"), s = el("summary", null, "Sources (" + prov.length + ")"), ul2 = el("ul", "src");\n      prov.forEach(function (p) { var li = el("li"); linkify(li, (p.label || p.type || "") + (p.checked_at ? " · checked " + p.checked_at : "") + " · " + (p.url || "")); ul2.appendChild(li); });\n      d.appendChild(s); d.appendChild(ul2); d.addEventListener("toggle", reportSize); app.appendChild(d);\n    }\n    if (head.note) app.appendChild(el("p", "note", head.note));\n    reportSize();\n  }\n  window.addEventListener("message", function (ev) {\n    var m = ev.data;\n    if (!m || m.jsonrpc !== "2.0") return;\n    if (m.id != null && pending[m.id] && (m.result !== undefined || m.error !== undefined)) {\n      var p = pending[m.id]; delete pending[m.id]; m.error ? p.reject(m.error) : p.resolve(m.result); return;\n    }\n    if (m.method === "ui/notifications/tool-input") {\n      var st = document.getElementById("status"), a = (m.params && m.params.arguments) || {};\n      if (st && a.task) st.textContent = "Finding tools for \\u201c" + a.task + "\\u201d…";\n    } else if (m.method === "ui/notifications/tool-result") {\n      render(m.params || {});\n    } else if (m.method === "ui/notifications/host-context-changed") {\n      applyTheme(m.params || {});\n    }\n  });\n  if (window.ResizeObserver) new ResizeObserver(reportSize).observe(app);\n  request("ui/initialize", { protocolVersion: "2026-01-26", capabilities: {}, clientInfo: { name: "gateonai-shortlist", version: "1.0.0" },\n                             appCapabilities: { availableDisplayModes: ["inline"] } })\n    .then(function (res) { applyTheme(res && res.hostContext); notify("ui/notifications/initialized", {}); })\n    .catch(function () { notify("ui/notifications/initialized", {}); });\n})();\n</script></body></html>\n'
+
+
+def _shortlist_tool_def():
+    return Tool(
+        **{"_meta": {"ui": {"resourceUri": SHORTLIST_UI_URI}}},  # 2026-12-18 MCP App
+        name="shortlist_tools", title="Shortlist AI Tools for a Task",
+        annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": True},
+        description=("A short list of AI tools for a task in one call, with optional filters: the provider states EU "
+                     "data hosting, the provider's pages refer to the GDPR, the tool has an official MCP server in the "
+                     "MCP Registry, and the pricing model. Each tool comes with the reasons it is on the list and the "
+                     "source of each fact (provider page and check date). Uses GateOnAI's semantic search. Provider "
+                     "statements are what the provider writes on its own website, not checks by GateOnAI."),
+        inputSchema={"type": "object", "properties": {
+            "task": {"type": "string", "description": "What the user wants to do, e.g. 'transcribe sales calls'"},
+            "eu_hosting_stated": {"type": "boolean", "default": False,
+                                  "description": "Only tools whose provider states EU data hosting"},
+            "gdpr_referred": {"type": "boolean", "default": False,
+                              "description": "Only tools whose provider pages refer to the GDPR"},
+            "has_mcp_server": {"type": "boolean", "default": False,
+                               "description": "Only tools with an official MCP server (MCP Registry, the tool's own domain)"},
+            "pricing": {"type": "string", "enum": list(_SHORTLIST_PRICING), "default": "any",
+                        "description": "Pricing model: any, has_free_plan (free or freemium) or paid"},
+            "limit": {"type": "integer", "default": 5, "description": "How many tools, 1 to 10 (default 5)"}},
+            "required": ["task"]},
+    )
+
+
+async def _sl_facts(t):
+    """EU / GDPR / MCP / pricing for one search result; the detail API only when the result lacks a field."""
+    need = ("eu_hosted", "gdpr_compliant", "mcp_registry_name", "pricing_type")
+    if all(k in t for k in need):
+        return t
+    slug = _p1d_slug(t.get("slug"))
+    if not slug:
+        return t
+    try:
+        d = await _p1d_get(f"/tools/{slug}/", ttl=3600)
+    except Exception:
+        return t
+    return {**d, **{k: v for k, v in t.items() if v not in (None, "")}}
+
+
+def _sl_src(page, checked):
+    if not page:
+        return ""
+    return f" (source: {page}" + (f", checked {checked}" if checked else "") + ")"
+
+
+async def _shortlist_call(a):
+    task = str(a.get("task") or "").strip()[:200]
+    if not task:
+        return _p1d_text("Error: 'task' is required, e.g. task='transcribe sales calls'.", True)
+    try:
+        limit = max(1, min(int(a.get("limit") or 5), 10))
+    except (TypeError, ValueError):
+        limit = 5
+    want_eu = bool(a.get("eu_hosting_stated"))
+    want_gdpr = bool(a.get("gdpr_referred"))
+    want_mcp = bool(a.get("has_mcp_server"))
+    pricing = str(a.get("pricing") or "any").lower()
+    if pricing not in _SHORTLIST_PRICING:
+        return _p1d_text("Error: pricing must be one of: any, has_free_plan, paid.", True)
+    try:
+        d = await _post("/semantic-search/", {"query": task, "explain": False})
+        cands = (d.get("results") or [])[:30]
+        eu_rows = {r.get("slug"): r for r in ((await _eu_rows()).get("results") or [])}
+    except Exception as e:
+        msg = ("the GateOnAI API did not respond in time, please try again" if isinstance(e, httpx.TimeoutException)
+               else (str(e) or type(e).__name__))
+        return _p1d_text(f"Error: {msg}", True)
+    out = []
+    dropped = {"EU hosting": 0, "GDPR": 0, "MCP server": 0, "pricing": 0}
+    # semantic search reads ~20 tools; tools with an MCP server or an EU statement are a small share of the catalogue,
+    # so with those filters the catalogue's filterable keyword search adds candidates (same method as search_ai_tools)
+    if want_eu or want_gdpr or want_mcp:
+        p = {"search": task, "page_size": 30, "ordering": "-gateonai_score"}
+        if want_eu: p["eu_hosted"] = "true"
+        if want_gdpr: p["gdpr_compliant"] = "true"
+        if want_mcp: p["has_mcp"] = "true"
+        try:
+            seen = {c.get("slug") for c in cands}
+            extra = [c for c in ((await _p1d_get("/tools/", p, ttl=900)).get("results") or []) if c.get("slug") not in seen]
+            for c in extra:
+                c["_via"] = "keyword"
+            cands = cands + extra
+        except Exception as e:
+            logger.warning(f"shortlist keyword candidates failed: {e}")
+    for t in cands:
+        f = await _sl_facts(t)
+        f["_via"] = t.get("_via", "semantic")
+        pt = str(f.get("pricing_type") or "").lower()
+        if want_eu and not f.get("eu_hosted"):
+            dropped["EU hosting"] += 1
+            continue
+        if want_gdpr and not f.get("gdpr_compliant"):
+            dropped["GDPR"] += 1
+            continue
+        if want_mcp and not f.get("mcp_registry_name"):
+            dropped["MCP server"] += 1
+            continue
+        if pricing == "has_free_plan" and pt not in ("free", "freemium"):
+            dropped["pricing"] += 1
+            continue
+        if pricing == "paid" and (not pt or pt in ("free", "freemium")):
+            dropped["pricing"] += 1
+            continue
+        out.append(f)
+        if len(out) >= limit:
+            break
+    filt = [label for label, on in (("provider states EU hosting", want_eu), ("GDPR referred to", want_gdpr),
+                                    ("official MCP server", want_mcp)) if on]
+    if pricing != "any":
+        filt.append("has a free plan" if pricing == "has_free_plan" else "paid plan")
+    _items = []  # 2026-12-18 data for the MCP App view
+    lines = [f'## Shortlist for "{task}": {len(out)} tool(s)',
+             f"Filters: {', '.join(filt) or 'none'} · candidates read: {len(cands)} from GateOnAI's search", ""]
+    for i, t in enumerate(out, 1):
+        slug, name = t.get("slug", ""), t.get("name", "?")
+        r = eu_rows.get(slug) or {}
+        checked = r.get("checked_at")
+        lines.append(f"### {i}. {name} ({t.get('pricing_type') or '?'})")
+        if t.get("tagline"):
+            lines.append(str(t["tagline"])[:200])
+        why = [f'matches "{task}" in GateOnAI\'s ' + ("keyword search" if t.get("_via") == "keyword" else "semantic search")]
+        if t.get("eu_hosted"):
+            s = (r.get("eu_text") or "").strip()
+            why.append("provider states EU data hosting" + (f': "{s[:200]}"' if s else "") + _sl_src(r.get("eu_page"), checked))
+            _prov_add(r.get("eu_page"), "provider_statement", f"EU hosting statement: {name}", checked)
+        if t.get("gdpr_compliant"):
+            page = r.get("gdpr_page") or t.get("gdpr_source_url") or ""
+            why.append("provider's page refers to the GDPR" + _sl_src(page, checked))
+            _prov_add(page, "provider_statement", f"GDPR reference: {name}", checked)
+        if t.get("mcp_registry_name"):
+            ep = str(t.get("mcp_remote_url") or "")
+            why.append(f"official MCP server in the MCP Registry: {t['mcp_registry_name']}"
+                       + (f" (endpoint {ep})" if ep and "{" not in ep else ""))
+            _prov_add("https://registry.modelcontextprotocol.io/", "registry", f"MCP Registry entry: {t['mcp_registry_name']}")
+        if t.get("gateonai_score"):
+            why.append(f"GateOnAI Score {t['gateonai_score']}/100 (GateOnAI's own automatic method: {BASE_URL}/how-we-score)")
+            _prov_add(f"{BASE_URL}/how-we-score", "gateonai_rule", "GateOnAI Score method")
+        lines.append("Why it is on the list:")
+        lines += [f"- {w}" for w in why]
+        _items.append({"name": name, "slug": slug, "pricing": t.get("pricing_type") or "",
+                       "tagline": str(t.get("tagline") or "")[:200], "reasons": why,
+                       "url": f"{BASE_URL}/tools/{slug}" if slug else ""})
+        if slug:
+            lines.append(f"→ {BASE_URL}/tools/{slug}")
+        lines.append("")
+    if not out:
+        if not cands:
+            lines.append(f"No tools found for '{task}'. Try other words.")
+        else:
+            worst = max(dropped, key=dropped.get)
+            lines.append(f"No tool matches all filters. The '{worst}' filter removed the most candidates "
+                         f"({dropped[worst]} of {len(cands)}); try without it, or use search_ai_tools.")
+    lines.append("Order: GateOnAI's search for the task (semantic first, then keyword matches when a filter is on), not a ranking of quality. Provider statements are "
+                 "what the provider writes on its own website at the check date, not checks by GateOnAI.")
+    _SL.set({"items": _items, "shortlist": {"title": lines[0].lstrip("# "), "filters": lines[1],
+             "note": lines[-1], "empty": next((l for l in lines if l.startswith("No tool")), "")}})
+    return _p1d_text("\n".join(lines))
+
+
 async def call_tool(ctx, params):
     name, arguments = params.name, (params.arguments or {})
+    _PROV.set([])  # 2026-12-18: provenance collected during this call
+    _SL.set(None)  # 2026-12-18: MCP App data
     # Record usage first (independent of whether the call itself
     # succeeds or fails below) - a failed call is still a real signal
     # that someone is actively using this tool.
     asyncio.create_task(_record_tool_call(name, _client_label(ctx)))
-    if _p1d_handles(name, arguments):  # 2026-11-26 P1d
+    if name == 'shortlist_tools':  # 2026-12-18
+        result = await _shortlist_call(arguments)
+    elif _p1d_handles(name, arguments):  # 2026-11-26 P1d
         result = await _p1d_call(name, arguments)
     else:
         result = await _call_tool_impl(name, arguments)
     result = await _p1d_after(name, arguments, result)
+    result = await _prov_after(name, arguments, result)  # 2026-12-18: Sources for get_tool_details
     try:
         for block in result.content:
             if getattr(block, "type", None) == "text":
@@ -1731,7 +1975,10 @@ async def call_tool(ctx, params):
     text = "\n".join(b.text for b in result.content if getattr(b, "type", None) == "text")
     links = [u.rstrip(".,;:_*") for u in _LINK_RE.findall(text)]
     result.structured_content = {"tool": name, "markdown": text, "links": list(dict.fromkeys(links))[:50],
-                                 "is_error": bool(getattr(result, "is_error", False))}
+                                 "is_error": bool(getattr(result, "is_error", False)),
+                                 "provenance": list(_PROV.get() or [])}  # 2026-12-18
+    if _SL.get():
+        result.structured_content.update(_SL.get())  # 2026-12-18 shortlist_tools: data for the MCP App view
     return result
 
 _PUBLIC_1H = CacheHint(ttl_ms=3600000, scope="public")  # lists change only with a release

@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.3.0 - 2026-12-18
+
+### Added
+- `shortlist_tools`: a short list of AI tools for one task, with the reason each tool is on it and its sources.
+  Optional filters: EU hosting stated, GDPR referred to on provider pages, official MCP server, pricing model.
+- MCP App: resource `ui://gateonai/shortlist.html` (`text/html;profile=mcp-app`), linked from `shortlist_tools`
+  through `_meta.ui.resourceUri`. Provider text is inserted as text only.
+- Optional `provenance` (url, type, label, checked_at) in the output schema. `get_tool_details` ends with a
+  "Sources" section listing the provider pages GateOnAI used.
+
+### Changed
+- Server instructions describe GateOnAI as "a European directory".
+- Internal 2.2.0 (provenance + shortlist_tools) was not released on its own; it is part of 2.3.0.
+
 ## 2.1.1.post2 - 2026-12-03
 
 - README: ownership line for the official MCP Registry (`mcp-name: io.github.giorgio44/gateonai-mcp`), so the registry entry can list

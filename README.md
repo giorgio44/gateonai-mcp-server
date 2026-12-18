@@ -58,6 +58,7 @@ Ready-made starting points; MCP clients show them as commands (for example with 
 | `get_best_for` | Top listed tools by GateOnAI Score for one goal (e.g. writing, images, coding) or for one category. |
 | `read_guides` | GateOnAI's guides and weekly notes (the blog): list or search them, or read one by slug - sections, the start of the text, the tools it names and the link to the full text. |
 | `get_community_workflows` | Workflow boards shared on GateOnAI (by GateOnAI or by visitors who chose to share them): title, steps, tools and how often they were copied. |
+| `shortlist_tools` | A short list (1 to 10) of AI tools for one task, with the reason each tool is on it and the provider pages each fact comes from. Optional filters: EU hosting stated by the provider, provider pages that refer to the GDPR, official MCP server, pricing model. In hosts that support MCP Apps it opens as an interactive card. |
 
 ## Structured output
 
@@ -249,6 +250,18 @@ Find AI tools whose providers, on their own websites, refer to the GDPR or state
 - `category` (string, optional): Optional category filter. Examples: 'writing-assistant', 'development', 'marketing', 'legal-ai'
 - `limit` (integer, optional): Number of results to return (default: 10, max: 24)
 
+
+### `shortlist_tools`
+
+A short list of AI tools for one task. Each tool comes with the reasons it is on the list and the provider pages
+each fact comes from (`provenance`: url, type, label, checked_at).
+
+- Inputs: `task` (required, plain text), `eu_hosting_stated`, `gdpr_referred`, `has_mcp_server` (true/false),
+  `pricing` (`any`, `has_free_plan`, `paid`), `limit` (1 to 10, default 5).
+- Output: text plus `structuredContent` with `items` (name, slug, pricing, tagline, reasons, url), `provenance` and `shortlist`.
+- The reasons repeat what the provider's own pages state. GateOnAI does not judge legal conformity.
+- MCP App: the tool declares `_meta.ui.resourceUri` = `ui://gateonai/shortlist.html` (`text/html;profile=mcp-app`).
+  Hosts that support MCP Apps show the list as a card; other hosts use the text. Provider text is inserted as text, never as HTML.
 
 ### `get_prompts_for_profession`
 
