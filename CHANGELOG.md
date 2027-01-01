@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.3.1 - 2027-01-01 (the hosted server at gateonai.com runs this code)
+
+Tool names and arguments are unchanged.
+
+### Fixed
+- `shortlist_tools`: with a filter (EU hosting stated, GDPR referred to, MCP server) the search looks only among the tools
+  that pass it. Before, the filter ran after the search and some tasks gave an empty list although listed tools existed.
+- Quoted provider sentences end at a whole word.
+- Links to category pages, My AI Stack and community boards use the current addresses.
+- Workflow plans wait for each other when several are asked at once, and name the steps for which no listed tool fits.
+- `get_best_for`: the `limit` text says that a goal always gives its top 3.
+
+### Changed
+- One more try, a second later, after "too many requests" or a short outage.
+- Errors say in plain words what went wrong and what to try next.
+- `get_ai_workflow` and `build_workflow_board` state that the goal text may be sent to an AI model provider (Groq) to plan
+  the steps, and may be kept with its result for up to 6 hours.
+- Server instructions begin with "what AI companies say about their tools, with the source and the date".
+- README: one question to try first.
+
 ## 2.3.0 - 2026-12-18
 
 ### Added

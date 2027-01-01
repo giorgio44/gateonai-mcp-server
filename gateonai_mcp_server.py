@@ -20,11 +20,12 @@ logger = logging.getLogger("gateonai-mcp")
 # where the service sets GATEONAI_MCP_REDIS=1. Every tool works without it.
 REDIS_ENABLED = aioredis is not None and os.getenv("GATEONAI_MCP_REDIS", "") == "1"
 
-SERVER_VERSION = "2.3.0"  # 2026-12-18: MCP App (ui://gateonai/shortlist.html) for shortlist_tools
+SERVER_VERSION = "2.3.1"  # 2027-01-01: shortlist_tools searches among the tools that pass its filters; clearer errors
+# was: SERVER_VERSION = "2.3.0"  # 2026-12-18: MCP App (ui://gateonai/shortlist.html) for shortlist_tools
 # was: SERVER_VERSION = "2.2.0"  # 2026-12-18: provenance on answers + shortlist_tools; instructions without "independent"
 # was: SERVER_VERSION = "2.1.1"  # 2026-12-03: wording of the public tool texts (no promo words)
 # was: SERVER_VERSION = "2.1.0"  # 2026-11-26 P1d: + 8 read-only tools (one per site service), optional inputs on 3 tools
-SERVER_INSTRUCTIONS = ("GateOnAI (www.gateonai.com) is a European directory of AI tools, made in Patras, Greece (EU) and hosted in Paris, France (EU). Tool descriptions are written from each provider's own website. GDPR and EU-hosting entries quote what the provider states on its own page, with the source and the check date: they are provider statements, not certifications. GateOnAI lists the pricing model only (free, freemium, free trial, paid), never prices. Compatible tools and pipelines are possible hand-overs based on input and output types, not confirmed integrations. Every tool here is read-only.")
+SERVER_INSTRUCTIONS = ("GateOnAI (www.gateonai.com), the AI Decision Platform for Business: what AI companies say about their tools, with the source and the date. A European directory of AI tools, made in Patras, Greece (EU) and hosted in Paris, France (EU). Tool descriptions are written from each provider's own website. GDPR and EU-hosting entries quote what the provider states on its own page, with the source and the check date: they are provider statements, not certifications. For a question such as 'Which AI tools for a task have a provider that states EU data hosting?' use shortlist_tools with eu_hosting_stated: it gives the sentence, the source and the date. GateOnAI lists the pricing model only (free, freemium, free trial, paid), never prices. Compatible tools and pipelines are possible hand-overs based on input and output types, not confirmed integrations. Every tool here is read-only.")
 
 # One typed output contract for every tool (2026-09-28). call_tool() fills structuredContent
 # from the final text in ONE place, so no tool can drift from it; the text content is unchanged
@@ -50,10 +51,36 @@ API_BASE = f"{BASE_URL}/api"
 TIMEOUT  = 15.0
 HEADERS  = {"User-Agent": "GateOnAI-MCP/1.0", "Accept": "application/json"}
 
+async def _once_more(send):
+    """The answer of send(); after a "too many requests" or a short outage, one more try a second later (2026-12-29)."""
+    r = await send()
+    if r.status_code in (429, 502, 503):
+        await asyncio.sleep(1.2)
+        r = await send()
+    r.raise_for_status()
+    return r.json()
+
 async def _get(path, params=None):
     async with httpx.AsyncClient(timeout=TIMEOUT, headers=HEADERS) as c:
-        r = await c.get(f"{API_BASE}{path}", params=params or {})
-        r.raise_for_status(); return r.json()
+        return await _once_more(lambda: c.get(f"{API_BASE}{path}", params=params or {}))
+
+def _why_failed(e):
+    """What went wrong and what to do next, in words a person can use (2026-12-29: it was the raw HTTP error)."""
+    if isinstance(e, httpx.TimeoutException):
+        return "the GateOnAI API did not respond in time, please try again"
+    if isinstance(e, httpx.HTTPStatusError):
+        code = e.response.status_code
+        if code == 404:
+            return ("nothing with this name or slug on GateOnAI. Use search_ai_tools to find the slug of a tool, "
+                    "or browse_categories for the slugs of the categories")
+        if code == 400:
+            return "GateOnAI could not read this request. Search words need 3 to 300 characters; check the other values too"
+        if code == 429:
+            return "too many requests at the moment, please try again in a few seconds"
+        return "the GateOnAI API has a problem at the moment, please try again in a minute"
+    if isinstance(e, httpx.HTTPError):
+        return "the GateOnAI API could not be reached, please try again"
+    return str(e) or type(e).__name__
 
 def _board_share_link(title, steps, is_workflow):
     """Share link that CONTAINS the board (2026-10-02; same v1 format as the website's utils/boardLink.js).
@@ -68,8 +95,7 @@ def _board_share_link(title, steps, is_workflow):
 
 async def _post(path, body):
     async with httpx.AsyncClient(timeout=TIMEOUT, headers=HEADERS) as c:
-        r = await c.post(f"{API_BASE}{path}", json=body)
-        r.raise_for_status(); return r.json()
+        return await _once_more(lambda: c.post(f"{API_BASE}{path}", json=body))
 
 WORKFLOW_TIMEOUT = 45.0  # /workflow-ai/ plans steps with Groq for uncached goals; can exceed 15 s (2026-09-28)
 
@@ -77,6 +103,51 @@ async def _post_slow(path, body):
     async with httpx.AsyncClient(timeout=WORKFLOW_TIMEOUT, headers=HEADERS) as c:
         r = await c.post(f"{API_BASE}{path}", json=body)
         r.raise_for_status(); return r.json()
+
+_PLAN_LOCK = asyncio.Lock()
+
+
+async def _plan_workflow(goal):
+    """A plan from /workflow-ai/, or None when the planner is busy. The site plans one goal at a time; a second one that
+    arrives meanwhile gets a general chain for a guessed profession (engine guided_v2_chain), which does not fit the
+    goal. So plans wait for each other here, a general chain is asked again, and it is never shown as the plan."""
+    for wait in (0, 4, 8):
+        if wait:
+            await asyncio.sleep(wait)
+        try:
+            await asyncio.wait_for(_PLAN_LOCK.acquire(), 60)
+        except asyncio.TimeoutError:
+            return None
+        try:
+            d = await _post_slow("/workflow-ai/", {"query": goal})
+        finally:
+            _PLAN_LOCK.release()
+        if d.get("planner_busy") == "limit":
+            return None  # no answers left for now: asking again does not help
+        if d.get("engine") != "guided_v2_chain" or d.get("needs_clarification"):
+            return d
+    return None
+
+
+_PLAN_BUSY = ("GateOnAI's workflow planner is busy or has reached its limit for now, so there is no plan for this goal yet. "
+              "Please try again later today. Meanwhile shortlist_tools finds tools for one step, and get_workflow_template has ready plans by profession.")
+
+
+def _missing_lines(d):
+    """The steps of the plan for which no listed tool fits (2026-12-30: they were left out without a word)."""
+    m = d.get("missing_steps") or []
+    if not m:
+        return []
+    return ["**No listed tool fits " + ("this step" if len(m) == 1 else "these steps") + ":**"] + [
+        f"- {s.get('action_label', '')}: {s.get('purpose', '')}" for s in m] + [
+        "Nothing else was put in its place. search_ai_tools can look with other words.", ""]
+
+
+def _plan_question(d, name):
+    opts = ", ".join(o.get("label", "") for o in (d.get("clarification_options") or []))
+    return (f"The goal is too broad to build a workflow. {d.get('clarification_question', '')} Options: {opts}. "
+            f"Call {name} again with a more specific goal.")
+
 
 def _fmt(t, v=False):
     lines = [f"**{t.get('name','?')}** ({t.get('pricing_type','?')})"]
@@ -407,7 +478,7 @@ async def _list_tools_raw():
             name="get_ai_workflow",
             title="Get AI Workflow",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": True},
-            description=f"Generate a step-by-step AI workflow for any profession, role, or business task. Uses GateOnAI's compatibility graph of {N('connections')}computed tool connections to suggest a tool sequence.",
+            description=f"Generate a step-by-step AI workflow for any profession, role, or business task. Uses GateOnAI's compatibility graph of {N('connections')}computed tool connections to suggest a tool sequence. The goal text may be sent to an AI model provider (Groq) to plan the steps, and may be kept with its result for up to 6 hours.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -448,7 +519,7 @@ async def _list_tools_raw():
             name="get_trending_tools",
             title="Get Trending Tools",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": False},
-            description="Get AI tools that are trending on GateOnAI by a fixed rule: at least 3 clicks to the tool's own website from GateOnAI visitors in the last 7 days (bots not counted). The list can be empty; the answer then says so and suggests whats_new (recently added tools) or search_ai_tools.",
+            description="Get AI tools that are trending on GateOnAI by a fixed rule: at least 3 clicks to the tool's own website from GateOnAI visitors in the last 7 days (bots not counted). The list can be short or empty; the answer then says so.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -544,7 +615,7 @@ async def _list_tools_raw():
             name="find_similar_by_philosophy",
             title="Find Conceptually Similar AI Tools",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": True},
-            description="Find AI tools that are conceptually or philosophically similar to a given tool - based on semantic embedding similarity of each tool's name and tagline (MiniLM), not just shared category. Different from get_compatible_tools, which uses the structural IO-Compatibility Graph (input/output matching) rather than meaning-based similarity. Use this for 'tools like X' questions, get_compatible_tools for 'what connects to X' questions.",
+            description="Find AI tools whose name and tagline are close in meaning to those of a given tool, by semantic embedding similarity (MiniLM), not by shared category or by input/output types. Answers questions like 'which tools are like X'.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -562,7 +633,7 @@ async def _list_tools_raw():
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "category": {"type": "string", "description": "Category slug, e.g. 'ai-agents', 'design', 'marketing', 'writing-assistant'. Use search_ai_tools or browse to find valid category slugs if unsure."},
+                    "category": {"type": "string", "description": "Category slug, e.g. 'ai-agents', 'design', 'marketing', 'writing-assistant'. An unknown slug returns an error message."},
                 },
                 "required": ["category"]
             },
@@ -585,11 +656,11 @@ async def _list_tools_raw():
             name="get_workflow_template",
             title="Get Pre-Built Workflow Template",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": True},
-            description=f"Get one of GateOnAI's {N('workflows')}pre-built, ready-made AI workflows for a specific profession - a deterministic, ordered sequence of steps each matched to a tool by category and GateOnAI Score, regenerated live from current tool data. Different from get_ai_workflow: this returns an existing, pre-built template for a known profession rather than generating a new custom one from free text - faster and more consistent for common roles.",
+            description=f"Get one of GateOnAI's {N('workflows')}pre-built, ready-made AI workflows for a specific profession - a deterministic, ordered sequence of steps each matched to a tool by category and GateOnAI Score, regenerated live from current tool data. It returns an existing template for a known profession and does not generate a new plan from free text.",
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "profession": {"type": "string", "description": "Profession slug. Examples: 'blogger', 'general-contractor', 'marketing-manager', 'software-developer', '3d-artist'. If unsure of the exact slug, use get_ai_workflow instead with a free-text description."}
+                    "profession": {"type": "string", "description": "Profession slug. Examples: 'blogger', 'general-contractor', 'marketing-manager', 'software-developer', '3d-artist'. A job title in words is matched to the closest template."}
                 },
                 "required": ["profession"]
             },
@@ -598,7 +669,7 @@ async def _list_tools_raw():
             name="build_workflow_board",
             title="Build AI Workflow Board",
             annotations={"readOnlyHint": True, "openWorldHint": True, "destructiveHint": False, "idempotentHint": False},
-            description="Turn a goal described in plain language into a GateOnAI Workbench board: tools from the GateOnAI catalog, connected step by step when they form a workflow. Returns the steps and a share link that contains the board itself - nothing is stored on GateOnAI's servers. The user can open the link, clone the board into their own Workbench and share it. Use when the user wants a ready-made, visual AI workflow they can open and edit.",
+            description="Turn a goal described in plain language into a GateOnAI Workbench board: tools from the GateOnAI catalog, connected step by step when they form a workflow. Returns the steps and a share link that contains the board itself; GateOnAI does not store the board. The goal text may be sent to an AI model provider (Groq) to plan the steps, and may be kept with its result for up to 6 hours. The user can open the link, clone the board into their own Workbench and share it. The board is a visual workflow that can be opened and edited.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -684,6 +755,8 @@ async def list_tools(ctx, params):
     if not any(t.name == 'shortlist_tools' for t in result.tools):
         result.tools.append(_shortlist_tool_def())  # 2026-12-18
     for t in result.tools:
+        if t.annotations is not None and not t.annotations.title:
+            t.annotations.title = t.title  # 2026-12-29: the Claude directory reads the title here too
         t.output_schema = OUTPUT_SCHEMA
     return result
 
@@ -745,9 +818,9 @@ _P1D_LOCKS = {}
 _P1D_TTL = {"/site-index/": 3600, "/io-graph/overview/": 3600, "/my-stack/roles/": 3600, "/tasks/explorer/": 1800,
             "/best-tools/": 1800, "/best-for/": 1800, "/categories/": 1800, "/ai-stack/": 1800}
 _P1D_PAGES = {  # public page for each service (same paths the site uses)
-    "category": "/category/{}", "free": "/free-ai-tools/{}", "use_case": "/ai-tool-for/{}", "alternatives": "/alternatives/{}",
-    "ai_stack": "/ai-stack-for/{}", "blog": "/blog/{}", "prompts": "/prompts/{}/", "my_stack": "/my-stack",
-    "community": "/workbench", "graph": "/graph", "browse": "/browse",
+    "category": "/categories/{}", "free": "/free-ai-tools/{}", "use_case": "/ai-tool-for/{}", "alternatives": "/alternatives/{}",
+    "ai_stack": "/ai-stack-for/{}", "blog": "/blog/{}", "prompts": "/prompts/{}/", "my_stack": "/my-ai-stack",
+    "community": "/workbench/community", "graph": "/graph", "browse": "/browse",
 }
 P1D_NEW_TOOLS = frozenset({"browse_categories", "find_tools_for_task", "get_alternatives", "get_ai_stack_page",
                            "get_stack_for_role", "get_best_for", "read_guides", "get_community_workflows"})
@@ -979,6 +1052,16 @@ async def _p1d_get_ai_stack_page(a):
     return _p1d_text("\n".join(lines))
 
 
+async def _p1d_role_tool(t):
+    """The API gives slugs for a role: read the name, pricing and score; the slug alone if that fails."""
+    if not (isinstance(t, str) and _P1D_SLUG.fullmatch(t)):
+        return t
+    try:
+        return await _p1d_get(f"/tools/{t}/", ttl=3600)
+    except Exception:
+        return t
+
+
 async def _p1d_get_stack_for_role(a):
     role = str(a.get("role") or "").strip()
     if not role:
@@ -1000,9 +1083,15 @@ async def _p1d_get_stack_for_role(a):
         exact = [scored[0][0]]
     r = await _p1d_get(f"/my-stack/role/{exact[0][0]}/")
     lines = [f"## AI stack for {r.get('profession', exact[0][0])}" + (f" ({r['sector']})" if r.get("sector") else ""), ""]
-    if r.get("steps"):
-        lines += _p1d_step_lines(r["steps"])
-    tl = _p1d_tools_block(r.get("tools"), _p1d_limit(a, 10, 20))
+    tools = [await _p1d_role_tool(t) for t in r["tools"]] if isinstance(r.get("tools"), list) else r.get("tools")
+    steps = r.get("steps") or []
+    if steps and isinstance(tools, list) and len(steps) == len(tools) and all(isinstance(s, str) for s in steps):
+        for i, (s, t) in enumerate(zip(steps, tools), 1):  # the page shows one tool for each step, in this order
+            lines += [f"**Step {i}: {s}**", _fmt(t) if isinstance(t, dict) else f"  → {BASE_URL}/tools/{t}", ""]
+        tools = None
+    elif steps:
+        lines += _p1d_step_lines(steps)
+    tl = _p1d_tools_block(tools, _p1d_limit(a, 10, 20))
     if tl:
         lines += ["", "### Tools"] + tl
     lines.append(f"🔗 {_p1d_page('my_stack')}")
@@ -1133,7 +1222,7 @@ async def _p1d_site_extras(a):
     try:
         h = (await _p1d_get("/homepage/", ttl=900)).get("stats", {})
         for key, label in (("use_cases_live_count", "🎯 Use-case pages"), ("comparisons_count", "⚖️ Comparison pages"),
-                           ("workflow_professions_count", "🧭 Profession workflows"), ("mcp_tools_count", "🔌 Tools with an MCP server listed")):
+                           ("mcp_tools_count", "🔌 Tools with an MCP server listed")):
             if isinstance(h.get(key), int) and h[key] > 0:
                 out.append(f"{label}: {h[key]:,}")
     except Exception:
@@ -1188,8 +1277,7 @@ async def _p1d_call(name, arguments):
         return await _P1D_IMPL[name](arguments)
     except Exception as e:
         logger.error(f"{name} failed: {e}")
-        msg = "the GateOnAI API did not respond in time, please try again" if isinstance(e, httpx.TimeoutException) else (str(e) or type(e).__name__)
-        return _p1d_text(f"Error: {msg}", True)
+        return _p1d_text(f"Error: {_why_failed(e)}", True)
 
 
 async def _p1d_after(name, arguments, result):
@@ -1243,7 +1331,8 @@ def _p1d_tool_defs():
         T("get_best_for", "Get Top Tools for a Goal or Category",
           "Top listed tools by GateOnAI Score for one goal (e.g. writing, images, coding) or for one category. Without arguments you get the goals. Scores are GateOnAI's own method, not an industry standard.",
           {"goal": {"type": "string", "description": "Goal key or words, e.g. 'writing', 'video'"},
-           "category": {"type": "string", "description": "Category slug instead of a goal, e.g. 'ai-agents'"}, "limit": _P1D_LIMIT}),
+           "category": {"type": "string", "description": "Category slug instead of a goal, e.g. 'ai-agents'"},
+           "limit": {"type": "integer", "default": 10, "description": "How many tools for a category (default 10). A goal always gives its top 3."}}),
         T("read_guides", "Read GateOnAI Guides",
           "GateOnAI's guides and weekly notes (the blog): list or search them, or read one by slug - sections, the start of the text, the tools it names and the link to the full text.",
           {"query": {"type": "string", "description": "Words to search titles, summaries and tags"},
@@ -1309,31 +1398,40 @@ async def _call_tool_impl(name, arguments):
             for t in r: lines.append(_fmt(t)); lines.append("")
             return CallToolResult(content=[TextContent(type="text",text="\n".join(lines))])
         elif name == "get_ai_workflow":
-            d = await _post_slow("/workflow-ai/", {"query":arguments.get("query","")})
+            d = await _plan_workflow(str(arguments.get("query") or "").strip()[:400])
+            if d is None:
+                return CallToolResult(content=[TextContent(type="text", text=_PLAN_BUSY)], isError=True)
+            if d.get("needs_clarification"):
+                return CallToolResult(content=[TextContent(type="text", text=_plan_question(d, name))])
             tools=d.get("tools",[]); wflows=d.get("workflows",[]); prof=d.get("meta",{}).get("profession","your role")
             lines=[f"# AI Workflow: {(arguments.get('query') or prof)[:80]}\n"]
             src = wflows or tools
             for i,s in enumerate(src,1):
-                n=s.get("step",s.get("name",f"Step {i}")); desc=s.get("description",s.get("why_text",s.get("tagline","")))
+                n=s.get("step") or " - ".join(x for x in (s.get("action_label"), s.get("name")) if x) or f"Step {i}"
+                desc=_cut(s.get("description") or s.get("why_text") or s.get("tagline") or "", 320)
                 lines.append(f"**Step {i}: {n}**")
                 if desc: lines.append(f"  {desc}")
+                if s.get("loose_match"): lines.append("  Loose match: check the tool's page before relying on it.")
                 url=s.get("tool_url",""); slug=s.get("slug","")
                 if url: lines.append(f"  → {url}")
                 elif slug: lines.append(f"  → {BASE_URL}/tools/{slug}")
                 lines.append("")
+            lines += _missing_lines(d)
+            if not src and not d.get("missing_steps"): lines.append("No suitable tools were found in the GateOnAI catalogue for this goal. Try to name the steps, e.g. 'transcribe a meeting and write a summary'.\n")
             lines.append(f"🔗 {BASE_URL}/build-my-business-ai-workflow")
             return CallToolResult(content=[TextContent(type="text",text="\n".join(lines))])
         elif name == "build_workflow_board":
             goal = str(arguments.get("goal", "")).strip()[:400]
             if len(goal) < 8:
                 return CallToolResult(content=[TextContent(type="text", text="Please describe the goal in a bit more detail (at least a short sentence).")])
-            d = await _post_slow("/workflow-ai/", {"query": goal})
+            d = await _plan_workflow(goal)
+            if d is None:
+                return CallToolResult(content=[TextContent(type="text", text=_PLAN_BUSY)], isError=True)
             if d.get("needs_clarification"):
-                opts = ", ".join(o.get("label", "") for o in (d.get("clarification_options") or []))
-                return CallToolResult(content=[TextContent(type="text", text=f"The goal is too broad to build a workflow. {d.get('clarification_question', '')} Options: {opts}. Call build_workflow_board again with a more specific goal.")])
+                return CallToolResult(content=[TextContent(type="text", text=_plan_question(d, name))])
             steps = [s for s in (d.get("tools") or []) if s.get("slug")][:6]
             if not steps:
-                return CallToolResult(content=[TextContent(type="text", text=f"No suitable tools were found in the GateOnAI catalog for: {goal}")])
+                return CallToolResult(content=[TextContent(type="text", text="\n".join([f"No suitable tools were found in the GateOnAI catalog for: {goal}", ""] + _missing_lines(d)))])
             is_wf = d.get("is_workflow") is True
             title = (goal[0].upper() + goal[1:])[:80]
             url = _board_share_link(title, steps, is_wf)  # nothing is saved on the server
@@ -1341,7 +1439,9 @@ async def _call_tool_impl(name, arguments):
             for i, s in enumerate(steps, 1):
                 lines.append(f"**Step {i}: {s.get('action_label') or s.get('name')}** - {s.get('name')}")
                 if s.get("why_text"): lines.append(f"  {s['why_text']}")
+                if s.get("loose_match"): lines.append("  Loose match: check the tool's page before relying on it.")
                 lines.append(f"  → {BASE_URL}/tools/{s['slug']}")
+            lines += [""] + _missing_lines(d)
             lines.append(f"\n🔗 Open or clone this board (free, no account). The board is contained in the link itself; "
                          f"GateOnAI does not store it: {url}")
             lines.append(f"\n_Generated automatically from GateOnAI catalog data. Tool availability, features and pricing change often - check with each provider. Terms: {BASE_URL}/terms_")
@@ -1441,6 +1541,7 @@ async def _call_tool_impl(name, arguments):
                              "its place.\n")
                 lines.append("For recently added tools use whats_new; to find tools for a task use search_ai_tools.")
             for i,t in enumerate(tools,1): lines.append(f"{i}. {_fmt(t)}\n")
+            if tools: lines.append("_Rule: at least 3 clicks to the tool's own website from GateOnAI visitors in the last 7 days (bots not counted), so the list can be short._")
             return CallToolResult(content=[TextContent(type="text",text="\n".join(lines))])
         elif name == "get_eu_gdpr_tools":
             # 2026-10-17: the provider's own sentence + source page + check date for every result (same data as
@@ -1479,14 +1580,15 @@ async def _call_tool_impl(name, arguments):
             return CallToolResult(content=[TextContent(type="text", text="\n".join(lines))])
         elif name == "get_prompts_for_profession":
             prof=arguments.get("profession","").lower().strip()
-            d=await _get("/prompts/",{"profession":prof,"page_size":min(arguments.get("limit",5),20)})
-            r=d.get("results",[])
+            n=_p1d_limit(arguments, 5, 20)
+            d=await _get("/prompts/",{"profession":prof,"page_size":n})
+            r=d.get("results",[])[:n]  # the API has pages of its own size
             if not r: return CallToolResult(content=[TextContent(type="text",text=f"No prompts for '{prof}'.")])
             lines=[f"## ✍️ Prompts for {prof.replace('-',' ').title()}\n"]
             for i,p in enumerate(r,1):
                 lines.append(f"### {i}. {p.get('title','')}")
                 if p.get("tool_name"): lines.append(f"*Tool: {p['tool_name']}*")
-                if p.get("prompt_text"): lines.append(f"\n```\n{p['prompt_text'][:300]}\n```\n")
+                if p.get("prompt_text"): lines.append(f"\n```\n{_cut(p['prompt_text'], 1500)}\n```\n")
             lines.append(f"\n🔗 {BASE_URL}/prompts/{prof}/")
             return CallToolResult(content=[TextContent(type="text",text="\n".join(lines))])
         elif name == "get_site_stats":
@@ -1495,7 +1597,8 @@ async def _call_tool_impl(name, arguments):
             fresh = await _read_stats()
             stat_lines = []
             for key, label in (("tools", "🔧 Tools"), ("categories", "📂 Categories"),
-                               ("connections", "🔗 Computed connections"), ("prompts", "✍️ Prompts")):
+                               ("connections", "🔗 Computed connections"), ("prompts", "✍️ Prompts"),
+                               ("workflows", "🧭 Ready workflow templates")):
                 f = _fig(fresh, key)
                 if f:
                     stat_lines.append(f"{label}: {f}")
@@ -1591,7 +1694,7 @@ async def _call_tool_impl(name, arguments):
         elif name == "whats_new":
             days = max(1, min(int(arguments.get("days", 7)), 30))
             category = str(arguments.get("category", "")).strip()
-            params = {"days": days}
+            params = {"days": days, "v": 2}  # v: not an answer cached before "total" existed
             if category:
                 params["category"] = category
             d = await _get("/tools/whats-new/", params)
@@ -1606,7 +1709,8 @@ async def _call_tool_impl(name, arguments):
 
             lines = [
                 f"# 🆕 New on GateOnAI — {cat_label}, last {days} day(s)",
-                f"{d.get('count', len(tools))} tool(s) found:\n",
+                (f"{d['total']:,} tools were added in this time. The {len(tools)} newest are listed; use the category parameter to see others.\n"
+                 if isinstance(d.get("total"), int) and d["total"] > len(tools) else f"{len(tools)} tool(s) found:\n"),
             ]
             for t in tools:
                 lines.append(
@@ -1623,7 +1727,7 @@ async def _call_tool_impl(name, arguments):
             d = await _get(f"/tools/{slug}/similar-by-meaning/", {"limit": limit})
 
             if "error" in d:
-                return CallToolResult(content=[TextContent(type="text",text=f"Error: {d['error']}")])
+                return CallToolResult(content=[TextContent(type="text",text=f"Error: {d['error']}")], isError=True)
 
             results = d.get("results", [])
             if not results:
@@ -1644,7 +1748,7 @@ async def _call_tool_impl(name, arguments):
             d = await _get(f"/tools/market-landscape/{category}/")
 
             if "error" in d:
-                return CallToolResult(content=[TextContent(type="text",text=f"Error: {d['error']}")])
+                return CallToolResult(content=[TextContent(type="text",text=f"Error: {d['error']}")], isError=True)
 
             if d.get("tool_count", 0) == 0:
                 return CallToolResult(content=[TextContent(type="text",text=f"No active tools currently found in category \'{category}\' on GateOnAI.")])
@@ -1675,7 +1779,7 @@ async def _call_tool_impl(name, arguments):
             d = await _get("/prompts/match-to-task/", {"task": task, "limit": limit})
 
             if "error" in d:
-                return CallToolResult(content=[TextContent(type="text",text=f"Error: {d['error']}")])
+                return CallToolResult(content=[TextContent(type="text",text=f"Error: {d['error']}")], isError=True)
 
             results = d.get("results", [])
             if not results:
@@ -1704,20 +1808,19 @@ async def _call_tool_impl(name, arguments):
                 lines.append(f"**Step {s.get('step_number','?')}: {s.get('action_label','')}**")
                 if s.get("purpose"): lines.append(f"  {s['purpose']}")
                 if t:
-                    lines.append(f"  Tool: {t.get('name','')} ({t.get('pricing_type','?')}) — Score {t.get('gateonai_score','?')}/100")
+                    lines.append(f"  Tool: {t.get('name','')} ({t.get('pricing_type','?')})" + (f" — Score {t['gateonai_score']}/100" if t.get('gateonai_score') else ""))
                     if t.get("tagline"): lines.append(f"  {t['tagline']}")
                     if t.get("slug"): lines.append(f"  → {BASE_URL}/tools/{t['slug']}")
                 lines.append("")
             if d.get("indexable") is False:  # 2026-11-25 P1a: same rule as the page (noindex)
                 lines.append("_This plan does not meet GateOnAI's publishing rule yet (its page is not indexed): treat it as a draft._\n")
-            lines.append(f"🔗 {BASE_URL}/workflows/{prof}")
+            lines.append(f"🔗 More workflows: {BASE_URL}/workflows")  # 2026-12-29: /workflows/<slug> is not a page
             return CallToolResult(content=[TextContent(type="text",text="\n".join(lines))])
         else:
             return CallToolResult(content=[TextContent(type="text",text=f"Unknown tool: {name}")], isError=True)
     except Exception as e:
         logger.error(f"{name} failed: {e}")
-        msg = str(e) or ("the GateOnAI API did not respond in time, please try again" if isinstance(e, httpx.TimeoutException) else type(e).__name__)
-        return CallToolResult(content=[TextContent(type="text", text=f"Error: {msg}")], isError=True)
+        return CallToolResult(content=[TextContent(type="text", text=f"Error: {_why_failed(e)}")], isError=True)
 
 # GateOnAI data/scores come from GateOnAI's own automatic method, not a
 # guarantee or certification - this notice is embedded directly in every
@@ -1830,6 +1933,11 @@ async def _sl_facts(t):
     return {**d, **{k: v for k, v in t.items() if v not in (None, "")}}
 
 
+def _cut(s, n=200):
+    """The provider's sentence; a longer one ends at a whole word with an ellipsis."""
+    return s if len(s) <= n else s[:n].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+
+
 def _sl_src(page, checked):
     if not page:
         return ""
@@ -1851,18 +1959,17 @@ async def _shortlist_call(a):
     if pricing not in _SHORTLIST_PRICING:
         return _p1d_text("Error: pricing must be one of: any, has_free_plan, paid.", True)
     try:
-        d = await _post("/semantic-search/", {"query": task, "explain": False})
+        only = [k for k, on in (("eu", want_eu), ("gdpr", want_gdpr), ("mcp", want_mcp)) if on]
+        d = await _post("/semantic-search/", {"query": task, "explain": False, **({"only": only} if only else {})})
         cands = (d.get("results") or [])[:30]
         eu_rows = {r.get("slug"): r for r in ((await _eu_rows()).get("results") or [])}
     except Exception as e:
-        msg = ("the GateOnAI API did not respond in time, please try again" if isinstance(e, httpx.TimeoutException)
-               else (str(e) or type(e).__name__))
-        return _p1d_text(f"Error: {msg}", True)
+        return _p1d_text(f"Error: {_why_failed(e)}", True)
     out = []
     dropped = {"EU hosting": 0, "GDPR": 0, "MCP server": 0, "pricing": 0}
-    # semantic search reads ~20 tools; tools with an MCP server or an EU statement are a small share of the catalogue,
-    # so with those filters the catalogue's filterable keyword search adds candidates (same method as search_ai_tools)
-    if want_eu or want_gdpr or want_mcp:
+    # 2027-01-01: with a filter the search itself looks only among the tools that pass it; the keyword search adds
+    # candidates when that gives fewer tools than asked for
+    if (want_eu or want_gdpr or want_mcp) and len(cands) < limit:
         p = {"search": task, "page_size": 30, "ordering": "-gateonai_score"}
         if want_eu: p["eu_hosted"] = "true"
         if want_gdpr: p["gdpr_compliant"] = "true"
@@ -1902,7 +2009,7 @@ async def _shortlist_call(a):
     if pricing != "any":
         filt.append("has a free plan" if pricing == "has_free_plan" else "paid plan")
     _items = []  # 2026-12-18 data for the MCP App view
-    lines = [f'## Shortlist for "{task}": {len(out)} tool(s)',
+    lines = [f'## Shortlist for "{task}": {len(out)} tool{"" if len(out) == 1 else "s"}',
              f"Filters: {', '.join(filt) or 'none'} · candidates read: {len(cands)} from GateOnAI's search", ""]
     for i, t in enumerate(out, 1):
         slug, name = t.get("slug", ""), t.get("name", "?")
@@ -1914,7 +2021,7 @@ async def _shortlist_call(a):
         why = [f'matches "{task}" in GateOnAI\'s ' + ("keyword search" if t.get("_via") == "keyword" else "semantic search")]
         if t.get("eu_hosted"):
             s = (r.get("eu_text") or "").strip()
-            why.append("provider states EU data hosting" + (f': "{s[:200]}"' if s else "") + _sl_src(r.get("eu_page"), checked))
+            why.append("provider states EU data hosting" + (f': "{_cut(s)}"' if s else "") + _sl_src(r.get("eu_page"), checked))
             _prov_add(r.get("eu_page"), "provider_statement", f"EU hosting statement: {name}", checked)
         if t.get("gdpr_compliant"):
             page = r.get("gdpr_page") or t.get("gdpr_source_url") or ""

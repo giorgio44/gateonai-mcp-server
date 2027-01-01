@@ -13,6 +13,10 @@
 
 **The official MCP server for [GateOnAI](https://www.gateonai.com) — the AI Decision Platform for Business.**
 
+What AI companies say about their tools. With the source and the date. Try this question first:
+
+> Which AI tools for customer support have a provider that states EU data hosting? Show me the sentence, the source and the date.
+
 Connect Claude, Cursor, Windsurf, and any MCP-compatible AI client to a live database of **thousands of listed AI tools**, a graph of **computed tool connections** (from automatically assigned input/output tags; not tested), and a prompt library of **thousands of prompts across dozens of professions**.
 
 No API key required. No registration. Works out of the box.
@@ -44,10 +48,10 @@ Ready-made starting points; MCP clients show them as commands (for example with 
 | `get_compatible_tools` | Find AI tools that may connect with a given tool, based on GateOnAI's IO-Compatibility Graph - computed automatically by matching the input/output content types (text, image, audio, video, code, etc.) that GateOnAI assig |
 | `find_ai_pipeline` | Find a computed sequence of AI tools that gets you from one type of content to another - e.g. audio to a finished blog post, or a single image to a full video. |
 | `whats_new` | See AI tools recently added to GateOnAI - based on the dates the tools were added, not a guess or a static list. |
-| `find_similar_by_philosophy` | Find AI tools that are conceptually or philosophically similar to a given tool - based on semantic embedding similarity of each tool's name and tagline (MiniLM), not just shared category. |
+| `find_similar_by_philosophy` | Find AI tools whose name and tagline are close in meaning to those of a given tool, by semantic embedding similarity (MiniLM), not by shared category or by input/output types. |
 | `get_market_landscape` | A computed statistical snapshot of one GateOnAI category: live tool count, GateOnAI Score distribution (average/median/min/max) and current top-scoring tools. |
 | `match_prompt_to_task` | Given a free-text description of a task (e.g. 'write a cold email to a client'), finds the closest existing prompt(s) from GateOnAI's prompt library using BM25 full-text search - not a semantic guess or an invented relev |
-| `get_workflow_template` | Get one of GateOnAI's pre-built, ready-made AI workflows for a specific profession - a deterministic, ordered sequence of steps each matched to a tool by category and GateOnAI Score, regenerated live from current tool |
+| `get_workflow_template` | Get one of GateOnAI's pre-built, ready-made AI workflows for a specific profession - a deterministic, ordered sequence of steps each matched to a tool by category and GateOnAI Score, regenerated live from current tool data. |
 | `build_workflow_board` | Turn a goal described in plain language into a GateOnAI Workbench board: tools from the GateOnAI catalog, connected step by step when they form a workflow. |
 | `analyze_ai_stack` | Automated observations about a set of AI tools (2-40 GateOnAI tool slugs): tools not currently listed, category overlaps, data connections in GateOnAI's IO-compatibility graph, and (My AI Stack DNA) what the stack can ma |
 | `browse_categories` | All GateOnAI categories with their tool counts, or the tools of one category ordered by GateOnAI Score (free_only=true: the category's free-plan list). |
@@ -163,6 +167,9 @@ claude mcp add --transport http gateonai https://www.gateonai.com/mcp/
 Once connected, ask your AI assistant naturally:
 
 ```
+"Which AI tools for customer support have a provider that states EU data hosting? Show me the sentence, the source and the date."
+→ Uses: shortlist_tools
+
 "Find free AI tools for video editing"
 → Uses: search_ai_tools
 
@@ -207,7 +214,7 @@ Search GateOnAI's database of thousands of listed AI tools. Find tools by name, 
 
 ### `get_ai_workflow`
 
-Generate a step-by-step AI workflow for any profession, role, or business task. Uses GateOnAI's compatibility graph of thousands of computed tool connections to suggest a tool sequence.
+Generate a step-by-step AI workflow for any profession, role, or business task. Uses GateOnAI's compatibility graph of thousands of computed tool connections to suggest a tool sequence. The goal text may be sent to an AI model provider (Groq) to plan the steps, and may be kept with its result for up to 6 hours.
 
 **Parameters:**
 - `query` (string, required): Describe your role, profession, or goal. Examples: 'freelance graphic designer building a client workflow', 'startup founder automating customer support', 'marketing manager creating YouTube content'
@@ -234,7 +241,7 @@ Get comprehensive details about a specific AI tool by its URL slug. Returns the 
 
 ### `get_trending_tools`
 
-Get AI tools that are trending on GateOnAI by a fixed rule: at least 3 clicks to the tool's own website from GateOnAI visitors in the last 7 days (bots not counted). The list can be empty; the answer then says so and suggests whats_new (recently added tools) or search_ai_tools.
+Get AI tools that are trending on GateOnAI by a fixed rule: at least 3 clicks to the tool's own website from GateOnAI visitors in the last 7 days (bots not counted). The list can be short or empty; the answer then says so.
 
 **Parameters:**
 - `limit` (integer, optional): Number of trending tools to return (default: 10, max: 20)
@@ -312,7 +319,7 @@ See AI tools recently added to GateOnAI - based on the dates the tools were adde
 
 ### `find_similar_by_philosophy`
 
-Find AI tools that are conceptually or philosophically similar to a given tool - based on semantic embedding similarity of each tool's name and tagline (MiniLM), not just shared category. Different from get_compatible_tools, which uses the structural IO-Compatibility Graph (input/output matching) rather than meaning-based similarity. Use this for 'tools like X' questions, get_compatible_tools for 'what connects to X' questions.
+Find AI tools whose name and tagline are close in meaning to those of a given tool, by semantic embedding similarity (MiniLM), not by shared category or by input/output types. Answers questions like 'which tools are like X'.
 
 **Parameters:**
 - `slug` (string, required): URL slug of the AI tool to find similar tools for. Examples: 'chatgpt', 'midjourney', 'notion'
@@ -324,7 +331,7 @@ Find AI tools that are conceptually or philosophically similar to a given tool -
 A computed statistical snapshot of one GateOnAI category: live tool count, GateOnAI Score distribution (average/median/min/max) and current top-scoring tools. Every number is computed directly from live catalog data at request time - never a prediction, estimate, or industry-wide claim beyond what GateOnAI itself catalogs.
 
 **Parameters:**
-- `category` (string, required): Category slug, e.g. 'ai-agents', 'design', 'marketing', 'writing-assistant'. Use search_ai_tools or browse to find valid category slugs if unsure.
+- `category` (string, required): Category slug, e.g. 'ai-agents', 'design', 'marketing', 'writing-assistant'. An unknown slug returns an error message.
 
 
 ### `match_prompt_to_task`
@@ -338,15 +345,15 @@ Given a free-text description of a task (e.g. 'write a cold email to a client'),
 
 ### `get_workflow_template`
 
-Get one of GateOnAI's pre-built, ready-made AI workflows for a specific profession - a deterministic, ordered sequence of steps each matched to a tool by category and GateOnAI Score, regenerated live from current tool data. Different from get_ai_workflow: this returns an existing, pre-built template for a known profession rather than generating a new custom one from free text - faster and more consistent for common roles.
+Get one of GateOnAI's pre-built, ready-made AI workflows for a specific profession - a deterministic, ordered sequence of steps each matched to a tool by category and GateOnAI Score, regenerated live from current tool data. It returns an existing template for a known profession and does not generate a new plan from free text.
 
 **Parameters:**
-- `profession` (string, required): Profession slug. Examples: 'blogger', 'general-contractor', 'marketing-manager', 'software-developer', '3d-artist'. If unsure of the exact slug, use get_ai_workflow instead with a free-text description.
+- `profession` (string, required): Profession slug. Examples: 'blogger', 'general-contractor', 'marketing-manager', 'software-developer', '3d-artist'. A job title in words is matched to the closest template.
 
 
 ### `build_workflow_board`
 
-Turn a goal described in plain language into a GateOnAI Workbench board: tools from the GateOnAI catalog, connected step by step when they form a workflow. Returns the steps and a share link that contains the board itself - nothing is stored on GateOnAI's servers. The user can open the link, clone the board into their own Workbench and share it. Use when the user wants a ready-made, visual AI workflow they can open and edit.
+Turn a goal described in plain language into a GateOnAI Workbench board: tools from the GateOnAI catalog, connected step by step when they form a workflow. Returns the steps and a share link that contains the board itself; GateOnAI does not store the board. The goal text may be sent to an AI model provider (Groq) to plan the steps, and may be kept with its result for up to 6 hours. The user can open the link, clone the board into their own Workbench and share it. The board is a visual workflow that can be opened and edited.
 
 **Parameters:**
 - `goal` (string, required): What the user wants to achieve, e.g. 'turn podcast episodes into blog posts and short social clips'
@@ -412,7 +419,7 @@ Top listed tools by GateOnAI Score for one goal (e.g. writing, images, coding) o
 **Parameters:**
 - `goal` (string, optional): Goal key or words, e.g. 'writing', 'video'
 - `category` (string, optional): Category slug instead of a goal, e.g. 'ai-agents'
-- `limit` (integer, optional): How many tools / items to return (default 10)
+- `limit` (integer, optional): How many tools for a category (default 10). A goal always gives its top 3.
 
 
 ### `read_guides`
